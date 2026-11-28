@@ -590,7 +590,8 @@ class QualityTests(context: Context, private val preview: PreviewHost) {
                     put("raw", probe {
                         // A second series at half the time (D41 A, 28 Nov 2026): whether shorter, less shaken frames let the merge average at sharp edges
                         // (text on a screen kept a single frame's noise around it); only the first series goes to the GPU
-                        rawBursts(device, thread, surface, lens, 1f, 8, listOf(0, -1), folder, "z1.0") { index, image, result ->
+                        // A third: 4 frames of up to 4× the time at as much less ISO (D42): what a still phone gains from fewer, longer frames
+                        rawBursts(device, thread, surface, lens, 1f, 8, listOf(0, -1), folder, "z1.0", longFrames = 4) { index, image, result ->
                             if (index == 1) metadata = camera2Metadata(lens.chars, result)
                             val orientation = exifOrientation(lens.chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0)
                             val meta = FrameMeta.from(lens.chars, result, image.width, image.height, orientation)
@@ -827,6 +828,8 @@ class QualityTests(context: Context, private val preview: PreviewHost) {
 
     private suspend fun rawBursts(
         device: CameraDevice, thread: CameraThread, surface: Surface, lens: Lens, zoom: Float, frames: Int, evs: List<Int>, folder: String, tag: String,
+        /** Frames of a further series at up to 4× the time and as much less ISO (the same brightness), 0 for none (D42). */
+        longFrames: Int = 0,
         keep: ((Int, Image, CaptureResult) -> Unit)? = null,
     ): JsonObject {
         val size = largest(lens.chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP), ImageFormat.RAW_SENSOR) ?: return buildJsonObject { put("skipped", "no RAW_SENSOR") }
@@ -853,6 +856,13 @@ class QualityTests(context: Context, private val preview: PreviewHost) {
                     for (ev in evs) {
                         val time = (exposure * 2.0.pow(ev)).toLong()
                         put("ev$ev", probe { burst(device, session, thread, surface, queue, lens, zoom, frames, time, iso, focus, folder, "${tag}_ev$ev", keep.takeIf { ev == evs.first() }) })
+                    }
+                    if (longFrames > 0) {
+                        // Fewer, longer frames at the same brightness (D42, 28 Nov 2026): the ISO down to a quarter where the sensor allows, the time up as much
+                        val lowest = lens.chars.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)?.lower ?: iso
+                        val longIso = maxOf(lowest, iso / 4)
+                        val longTime = exposure * iso / longIso
+                        put("long", probe { burst(device, session, thread, surface, queue, lens, zoom, longFrames, longTime, longIso, focus, folder, "${tag}_long", null) })
                     }
                 }
             } finally {
