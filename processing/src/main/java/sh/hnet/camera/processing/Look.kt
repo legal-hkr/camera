@@ -38,6 +38,9 @@ data class Look(
     val shadowKey: Float = 0.4f,
     val shadowShare: Float = 50f,
     val shadowRatio: Float = 2.3f,
+    /** Scene brightness ([Stats.sceneEv]) from which the darker part's key starts, and from which it is full: snow by day is 17, dusk and rooms 6–12. */
+    val shadowEvFrom: Float = 13f,
+    val shadowEvFull: Float = 15f,
     /** How much brighter the shadows may be lifted than the highlights' exposure. */
     val maxRatio: Float = 32f,
     /** How much a brighter exposure is preferred over the next darker one in the fusion. */
@@ -90,7 +93,7 @@ data class Look(
 
     override fun toString(): String = listOf(
         color?.contentToString(), hues?.contentToString(), neutralize, green, warmTint?.contentToString(), warmFrom, warmFull, key, keyEv, keyDark, blackDark,
-        whitePercentile, white, shadowKey, shadowShare, shadowRatio, maxRatio, fuseBias, fuseHigh, fuseSoft, stretchPercentile, stretchWhite, maxStretch,
+        whitePercentile, white, shadowKey, shadowShare, shadowRatio, shadowEvFrom, shadowEvFull, maxRatio, fuseBias, fuseHigh, fuseSoft, stretchPercentile, stretchWhite, maxStretch,
         blackPercentile, blackSoft, contrast, midtones, clarity, clarityLow, clarityRadius, clarityEdge, saturation,
         chromaRadius, chromaEdge, chromaKeep, lumaDenoise, lumaNoise, lumaEdge, sharpen, sharpenRadius, gainLinear, gainQuadratic, gainMaxStops,
     ).joinToString(prefix = "Look(", postfix = ")")

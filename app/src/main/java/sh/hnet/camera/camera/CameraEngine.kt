@@ -157,6 +157,8 @@ data class EngineState(
     val raw: Boolean = false,
     /** The session has the raw stream for Photo's own processing: a photo may be a series developed by the app. */
     val processing: Boolean = false,
+    /** The physical lenses whose raw streams Photo's session has (D38: one per sensor; a series comes from whichever takes the picture). */
+    val rawLenses: Set<String> = emptySet(),
     /** The session has the 50 MP raw stream: a shot is that DNG alone. */
     val raw50: Boolean = false,
     /** A recording is being finished and saved: the shutter waits for it. */
@@ -351,6 +353,8 @@ class CameraEngine(context: Context) {
     private var still: StillOutput? = null
     /** The session's raw stream (Photo and Pro with the DNG asked for), and Pro's 50 MP one. */
     private var rawOutput: ImageOutput? = null
+    /** Photo's own processing: the raw stream of each lens of the session's set (null: the logical camera's own), the series taken from the active lens'. */
+    private var seriesOutputs: Map<String?, ImageOutput> = emptyMap()
     private var raw50Output: ImageOutput? = null
     /** The physical lens the camera streams from now (the newest result's; null before this session's first), and whether the session has had a result yet. */
     @Volatile
@@ -442,6 +446,33 @@ class CameraEngine(context: Context) {
         raw50 = request.mode == Mode.PRO && request.raw50 && request.camera.fiftyMp,
         processing = request.mode == Mode.PHOTO && request.processing && request.camera.raw != null,
     )
+
+    /**
+     * The sets of lenses whose raw streams Photo's session may have (D38, 28 Nov 2026), the largest first: the zoom's lens with any of the other lenses
+     * the zoom's stops and the macro switch use; the camera confirms which (the Pixel takes one stream per sensor: the main lens, the ultrawide and the
+     * tele together, so the zoom and the macro switch need no new session except across its main lens' 2× mode). Without the zoom's lens among the raw
+     * lenses: the logical camera's raw stream.
+     */
+    private fun seriesSets(request: CameraRequest): List<List<String?>> {
+        val spec = request.camera
+        val anchor = request.rawLens?.takeIf { it in spec.rawLenses } ?: return listOf(listOf(null))
+        // The lenses the zoom's stops use (the macro switch goes to the ultrawide's stop lens); a lens of another mode than its stop's isn't switched to
+        val others = spec.zoom.stops.mapNotNull { it.lens }.distinct().filter { it != anchor && it in spec.rawLenses }.take(MAX_SERIES_LENSES)
+        // Two modes of one sensor (the same focal length: the main lens and its 2× crop) never stream together: such sets aren't even asked
+        val focal = (others + anchor).associateWith { lens -> characteristicsOf(lens)?.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull() }
+        fun oneSensorEach(set: List<String>): Boolean = set.indices.none { i -> (i + 1 until set.size).any { j -> sameSensor(focal[set[i]], focal[set[j]]) } }
+        val subsets = (0 until (1 shl others.size)).map { mask -> others.filterIndexed { i, _ -> mask and (1 shl i) != 0 } }.sortedByDescending { it.size }
+        return subsets.map { listOf(anchor) + it }.filter { oneSensorEach(it) }.map { set -> set.map<String, String?> { it } }
+    }
+
+    /** Two lenses of the same focal length (within 1 %): two modes of one sensor. */
+    private fun sameSensor(a: Float?, b: Float?): Boolean = a != null && b != null && abs(a - b) <= 0.01f * maxOf(a, b)
+
+    /** The camera's answers on sessions asked about, for the process' life (the same session gets the same answer; a lens change asked again). */
+    private val sessionAnswers = HashMap<String, Boolean?>()
+
+    /** A lens' raw size (null: the logical camera's). */
+    private fun seriesSize(spec: CameraSpec, lens: String?): PixelSize = lens?.let { spec.rawLenses[it] } ?: spec.raw ?: PixelSize(0, 0)
 
     /** The raw stream a request's session has: its size, and the physical lens it is asked of (null: the logical camera's). */
     private fun rawStream(request: CameraRequest): Pair<PixelSize, String?>? {
@@ -690,20 +721,23 @@ class CameraEngine(context: Context) {
         // Right after a new session its first result may not be in yet: the lens it streams from is waited for a moment (a camera that doesn't report one,
         // results in and still none, gets the raw target anyway: a lens not streaming only loses that buffer)
         // A series takes this session's exposure from its result: waited for too, whatever the lens
-        if (((rawOutput?.lens != null && request.raw) || (series != null && request.processing)) && !video && !resultSeen) withTimeoutOrNull(FIRST_RESULT_MS) { while (!resultSeen) delay(SETTLE_POLL_MS) }
+        if (((rawOutput?.lens != null && request.raw) || (series != null && seriesOutputs.isNotEmpty())) && !video && !resultSeen) withTimeoutOrNull(FIRST_RESULT_MS) { while (!resultSeen) delay(SETTLE_POLL_MS) }
         val lensMatches = rawOutput?.let { it.lens == null || activeLens == null || it.lens == activeLens } == true
         // Photo's own processing: a series of the raw stream's lens, not with a flash (metered for one lit frame) nor when the camera took the picture with
         // another lens by itself (the camera's own photo then)
         var notSeries: String? = null
         if (series != null) {
+            // The raw stream of the lens taking the picture (the logical camera's when the session has that one; a camera that reports no lens: the only one)
+            // A camera that reports no lens: the session's own lens (the zoom's)
+            val seriesOut = seriesOutputs[null] ?: activeLens?.let { seriesOutputs[it] } ?: seriesOutputs[request.rawLens]?.takeIf { activeLens == null }
             notSeries = when {
-                !request.processing || rawOutput == null -> "session without raw"
+                !request.processing || seriesOutputs.isEmpty() -> "session without raw"
                 !request.camera.manualSensor -> "no manual sensor"
-                !lensMatches -> "lens ${activeLens} not raw ${rawOutput?.lens}"
+                seriesOut == null -> "lens $activeLens not raw ${seriesOutputs.keys.joinToString("+")}"
                 metered -> "flash"
                 else -> null
             }
-            if (notSeries == null) rawOutput?.let { out -> shootSeries(out, session, device, request, deviceRotation, series, { notSeries = it }, onShutter)?.let { return it } }
+            if (notSeries == null && seriesOut != null) shootSeries(seriesOut, session, device, request, deviceRotation, series, { notSeries = it }, onShutter)?.let { return it }
         }
         val rawOut = rawOutput?.takeIf { request.raw && !video && lensMatches }
         val rawOtherLens = rawOutput != null && request.raw && !video && rawOut == null
@@ -1430,7 +1464,12 @@ class CameraEngine(context: Context) {
     }
 
     /** One rung of a ladder: the range, the still stream (none in a video session without photos) and the video stream (Video mode). */
-    private data class Rung(val range: PictureRange, val still: StillFormat?, val video: VideoFormat?, val analysis: Boolean = false, val motion: Boolean = false, val raw: Boolean = false, val raw50: Boolean = false)
+    private data class Rung(
+        val range: PictureRange, val still: StillFormat?, val video: VideoFormat?, val analysis: Boolean = false, val motion: Boolean = false, val raw: Boolean = false,
+        val raw50: Boolean = false,
+        /** Photo's own processing: the lenses whose raw streams the rung has (null: the logical camera's). */
+        val rawSet: List<String?>? = null,
+    )
 
     private fun rungs(request: CameraRequest): List<Rung> {
         val spec = request.camera
@@ -1444,9 +1483,10 @@ class CameraEngine(context: Context) {
                     // 50 MP: every rung with the maximum-resolution raw stream before any without it (the shot is that raw image alone; the rest only
                     // serves the preview)
                     request.mode == Mode.PRO && request.raw50 && spec.fiftyMp -> photo.map { it.copy(raw50 = true) } + photo
+                    request.raw && spec.raw != null -> photo.flatMap { listOf(it.copy(raw = true), it) }
                     // Photo's own processing the same way, after the motion photo (D30: a rung with it and without the raw stream comes before one with
-                    // the raw stream and without it)
-                    (request.raw || request.processing) && spec.raw != null -> photo.flatMap { listOf(it.copy(raw = true), it) }
+                    // the raw stream and without it); each rung first with the largest set of lenses' raw streams the camera confirms (D38)
+                    request.processing && spec.raw != null -> photo.flatMap { rung -> seriesSets(request).map { rung.copy(raw = true, rawSet = it) } + rung }
                     else -> photo
                 }
             }
@@ -1487,13 +1527,20 @@ class CameraEngine(context: Context) {
             if (rung.still != null && stillPlan == null) continue
             val format = if (rung.still == StillFormat.JPEG_R) ImageFormat.JPEG_R else ImageFormat.JPEG
             val last = index == rungs.lastIndex
-            val confirmed = if (spec.sessionQueries && Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) supported(spec.id, request, previewSize, rung, stillPlan, format) else null
+            // A change wanted meanwhile: this ladder is for nothing any more
+            if (desired.value.shape() != want.shape()) return false
+            val confirmed = if (spec.sessionQueries && Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+                val key = listOf(spec.id, sessionShape(request), previewSize, rung, stillPlan, format).toString()
+                sessionAnswers.getOrPut(key) { supported(spec.id, request, previewSize, rung, stillPlan, format) }
+            } else {
+                null
+            }
             if (!last && confirmed == false) continue
             // A lens' own raw stream and the maximum-resolution mode only as the camera confirms them (CLAUDE.md, session safety: a refused physical or
             // maximum-resolution stream may restart the camera service)
             if (rung.raw && rawStream(request)?.second != null && confirmed != true) continue
-            // Photo's own processing, the default mode's: its raw stream only as the camera confirms it, whatever the lens
-            if (rung.raw && request.processing && confirmed != true) continue
+            // Photo's own processing, the default mode's: its raw streams only as the camera confirms them, whatever the lenses
+            if (rung.rawSet != null && confirmed != true) continue
             if (rung.raw50 && confirmed != true) continue
             // A rung with the analysis stream needs a size for it; without one the next rung (without analysis) is tried
             val analysisSize = if (rung.analysis) analysisSize(spec, rung.range) ?: continue else null
@@ -1503,10 +1550,16 @@ class CameraEngine(context: Context) {
             var motion: MotionBuffer? = null
             var raw: ImageOutput? = null
             var raw50: ImageOutput? = null
+            var series: Map<String?, ImageOutput> = emptyMap()
             val made = try {
                 output = stillPlan?.let { StillOutput(it, rung.still, format) }
-                val rawStream = rawStream(request)?.takeIf { rung.raw }
-                raw = rawStream?.let { (size, lens) -> ImageOutput(size.width, size.height, ImageFormat.RAW_SENSOR, if (request.processing) SERIES_BUFFERS else RAW_BUFFERS, lens) }
+                val rawStream = rawStream(request)?.takeIf { rung.raw && rung.rawSet == null }
+                raw = rawStream?.let { (size, lens) -> ImageOutput(size.width, size.height, ImageFormat.RAW_SENSOR, RAW_BUFFERS, lens) }
+                // A buffer is taken only by the lens that takes the picture: the others' readers stay empty
+                // Each reader kept as it is made, so a later one refused still lets the earlier ones be closed
+                val built = LinkedHashMap<String?, ImageOutput>()
+                series = built
+                rung.rawSet?.forEach { lens -> built[lens] = seriesSize(spec, lens).let { ImageOutput(it.width, it.height, ImageFormat.RAW_SENSOR, SERIES_BUFFERS, lens) } }
                 // One 50 MP buffer (about 60 MB): its bytes are copied out at once, the buffer back for the next shot
                 raw50 = spec.raw50?.takeIf { rung.raw50 }?.let { ImageOutput(it.width, it.height, ImageFormat.RAW10, 1) }
                 video = rung.video?.let { VideoRecorder(it, audio, scope) }
@@ -1523,6 +1576,7 @@ class CameraEngine(context: Context) {
                     // The motion photo's frames in the sensor's clock, as the photo's own timestamp
                     motion?.let { OutputConfiguration(it.surface).apply { dynamicRangeProfile = profile; timestampBase = OutputConfiguration.TIMESTAMP_BASE_SENSOR } },
                     raw?.let { OutputConfiguration(it.reader.surface).apply { it.lens?.let { lens -> setPhysicalCameraId(lens) } } },
+                    *series.values.map { out -> OutputConfiguration(out.reader.surface).apply { out.lens?.let { setPhysicalCameraId(it) } } }.toTypedArray(),
                     raw50?.let { OutputConfiguration(it.reader.surface).apply { addSensorPixelModeUsed(CameraMetadata.SENSOR_PIXEL_MODE_MAXIMUM_RESOLUTION) } },
                 )
                 val closeOutputs: () -> Unit = {
@@ -1532,6 +1586,7 @@ class CameraEngine(context: Context) {
                     motion?.release()
                     raw?.close()
                     raw50?.close()
+                    series.values.forEach { it.close() }
                 }
                 configure(device, sessionParameters(device.createCaptureRequest(template(request)), request, rung.video), outputs, closeOutputs)
             } catch (e: Exception) {
@@ -1546,6 +1601,7 @@ class CameraEngine(context: Context) {
                 motion?.release()
                 raw?.close()
                 raw50?.close()
+                series.values.forEach { it.close() }
                 continue
             }
             // The world may have moved while the session was being made: the device lost, another request or surface wanted (only the aspect of a square cut
@@ -1557,6 +1613,7 @@ class CameraEngine(context: Context) {
             session = made
             still = output
             rawOutput = raw
+            seriesOutputs = series
             raw50Output = raw50
             recorder = video
             analyzing = analysis
@@ -1566,7 +1623,7 @@ class CameraEngine(context: Context) {
             _state.update {
                 EngineState(
                     CameraStatus.Ready, request, rung.range, rung.video, frameShown = false, analysis = analysis != null, motion = motion != null,
-                    raw = raw != null && !request.processing, raw50 = raw50 != null, processing = raw != null && request.processing,
+                    raw = raw != null, raw50 = raw50 != null, processing = series.isNotEmpty(), rawLenses = series.keys.filterNotNull().toSet(),
                 )
             }
             repeat()
@@ -1601,9 +1658,10 @@ class CameraEngine(context: Context) {
             OutputConfiguration(if (tenBit) ImageFormat.YCBCR_P010 else ImageFormat.YUV_420_888, Size(size.width, size.height)).apply { dynamicRangeProfile = profile }
         } else null
         val motion = if (rung.motion) OutputConfiguration(ImageFormat.PRIVATE, Size(previewSize.width, previewSize.height), HardwareBuffer.USAGE_VIDEO_ENCODE).apply { dynamicRangeProfile = profile; timestampBase = OutputConfiguration.TIMESTAMP_BASE_SENSOR } else null
-        val raw = rawStream(request)?.takeIf { rung.raw }?.let { (size, lens) -> OutputConfiguration(ImageFormat.RAW_SENSOR, Size(size.width, size.height)).apply { lens?.let { setPhysicalCameraId(it) } } }
+        val raw = rawStream(request)?.takeIf { rung.raw && rung.rawSet == null }?.let { (size, lens) -> OutputConfiguration(ImageFormat.RAW_SENSOR, Size(size.width, size.height)).apply { lens?.let { setPhysicalCameraId(it) } } }
+        val series = rung.rawSet.orEmpty().map { lens -> seriesSize(request.camera, lens).let { OutputConfiguration(ImageFormat.RAW_SENSOR, Size(it.width, it.height)).apply { lens?.let { id -> setPhysicalCameraId(id) } } } }
         val raw50 = request.camera.raw50?.takeIf { rung.raw50 }?.let { OutputConfiguration(ImageFormat.RAW10, Size(it.width, it.height)).apply { addSensorPixelModeUsed(CameraMetadata.SENSOR_PIXEL_MODE_MAXIMUM_RESOLUTION) } }
-        val outputs = listOfNotNull(preview, video, still?.let { OutputConfiguration(format, Size(it.capture.width, it.capture.height)) }, analysis, motion, raw, raw50)
+        val outputs = listOfNotNull(preview, video, still?.let { OutputConfiguration(format, Size(it.capture.width, it.capture.height)) }, analysis, motion, raw, raw50) + series
         val config = SessionConfiguration(SessionConfiguration.SESSION_REGULAR, outputs)
         config.setSessionParameters(sessionParameters(setup.createCaptureRequest(template(request)), request, rung.video))
         setup.isSessionConfigurationSupported(config)
@@ -2329,6 +2387,7 @@ class CameraEngine(context: Context) {
         sessionKey = null
         still = null
         rawOutput = null
+        seriesOutputs = emptyMap()
         raw50Output = null
         activeLens = null
         resultSeen = false
@@ -2475,6 +2534,8 @@ class CameraEngine(context: Context) {
         const val RAW_BUFFERS = 2
         /** A series' raw images held at once while each goes to the GPU (about 25 MB each): room for a frame or two of delay. */
         const val SERIES_BUFFERS = 4
+        /** At most this many other lenses tried next to the zoom's one (16 sets). */
+        const val MAX_SERIES_LENSES = 4
         /** Frames of a series (the computer prototype's; LOGIKA §38.1). */
         const val SERIES_FRAMES = 8
         /** How long a series may take beyond its frames' time (the first frame's start, the GPU's copies, results coming late). */

@@ -341,7 +341,9 @@ private class Pass(
         val (short, ratio) = timed("exposureMs") {
             val small = downMean(rgb, 8, luminance = true)
             val values = small.use { gpu.read(it, 1) }
-            Stats.exposure(values, cw / 8, ch / 8, look, key)
+            // The darker part's own key only in bright daylight (snow, white walls): at dusk the phone keeps the shadows dark (28 Nov 2026)
+            val bright = ev?.let { ((it - look.shadowEvFrom) / maxOf(look.shadowEvFull - look.shadowEvFrom, 1e-3f)).coerceIn(0.0, 1.0) } ?: 1.0
+            Stats.exposure(values, cw / 8, ch / 8, look.copy(shadowKey = (look.shadowKey * bright).toFloat()), key)
         }
         stats["short"] = short
         stats["ratio"] = ratio

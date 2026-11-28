@@ -1086,7 +1086,7 @@ class ViewfinderViewModel(app: Application) : AndroidViewModel(app) {
         val reset = lensOf(value) != before && (_ui.value.focus != null || _ui.value.exposure != 0)
         if (reset) _ui.update { it.copy(focus = null, locked = false, exposure = 0) }
         when {
-            jump && told != null && scale.lensAt(value) != told -> {
+            jump && told != null && scale.lensAt(value) != told && !covered(scale.lensAt(value)) -> {
                 // A stop tapped with the DNG on, another lens' raw stream: the picture covered first, the lens and its session together, then the picture
                 // back (owner, 25 Nov 2026: not the switch seen and then covered); the zoom sent then is the newest one
                 dropRawLensWait()
@@ -1149,8 +1149,23 @@ class ViewfinderViewModel(app: Application) : AndroidViewModel(app) {
         val camera = camera ?: return
         val reported = engine.activeLens?.takeIf { it in camera.rawLenses }
         val lens = reported ?: scale.lensAt(_ui.value.zoom) ?: return
+        // Photo's session has that lens' raw stream already (D38): the same session, its lens as it was told
+        if (lens != told && covered(lens)) {
+            rawLensPick = told
+            return
+        }
         rawLensPick = lens
         if (lens != told) configure(freeze)
+    }
+
+    /** Photo's session has [lens]'s raw stream among its set (D38: the main lens, the ultrawide and the tele in one session): no new session for it. */
+    private fun covered(lens: String?): Boolean {
+        if (lens == null || _ui.value.mode != Mode.PHOTO || _entry.value is Entry.Capture) return false
+        // Only the session running now, the one last told (while a new one is built the state still describes the old one)
+        val state = engineState.value
+        val running = state.request ?: return false
+        val shown = _shown.value ?: return false
+        return state.status == CameraStatus.Ready && engine.sameSession(running, shown) && state.processing && lens in state.rawLenses
     }
 
     /** A lens change of the DNG's raw stream still waiting: decided now, without the frozen frame (a photo takes it: the engine must know before the shot). */

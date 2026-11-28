@@ -6,6 +6,7 @@ import android.graphics.BitmapFactory
 import android.graphics.ImageDecoder
 import android.graphics.ImageFormat
 import android.graphics.SurfaceTexture
+import android.hardware.HardwareBuffer
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraConstrainedHighSpeedCaptureSession
@@ -31,6 +32,7 @@ import android.os.PowerManager
 import android.os.SystemClock
 import android.util.Range
 import android.util.Size
+import androidx.annotation.RequiresApi
 import android.view.Surface
 import androidx.annotation.StringRes
 import androidx.core.graphics.get
@@ -103,6 +105,9 @@ class LiveTests(context: Context, private val preview: PreviewHost) {
         LiveTest("raw_ring", R.string.title_test_raw_ring) { rawRing(it) },
         LiveTest("gpu_align", R.string.title_test_gpu_align) { GpuAlign.run(manager, preview, id = it) },
         LiveTest("raw", R.string.title_test_raw) { raw(it) },
+        LiveTest("raw_lens_sets", R.string.title_test_raw_lens_sets, inRunAll = false) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) rawLensSets(it) else notOffered("asking without configuring (Android 15+)")
+        },
     )
 
     private fun chars(id: String) = manager.getCameraCharacteristics(id)
@@ -714,6 +719,59 @@ class LiveTests(context: Context, private val preview: PreviewHost) {
             }
         } finally {
             readers.forEach { it.close() }
+        }
+    }
+
+    /**
+     * Which sets of lenses' raw streams the camera takes in one session next to Photo's own streams (preview, still, analysis; with the motion photo's
+     * stream and without), with an HLG preview and Ultra HDR and with an SDR one and JPEG – asked only (Android 15+), nothing configured. A session with
+     * the raw streams of the lenses the camera switches between by itself (the main lens and the ultrawide for close subjects, the 2× crop and the tele)
+     * would take a series from whichever lens takes the picture without a new session (no blanking at the zoom's lens changes, the app's processing in
+     * macro too). Single lenses are the baseline (the app's sessions today).
+     */
+    @RequiresApi(Build.VERSION_CODES.VANILLA_ICE_CREAM)
+    private fun rawLensSets(id: String): JsonObject {
+        val chars = chars(id)
+        val map = map(id)
+        val lenses = chars.physicalCameraIds.mapNotNull { lens ->
+            val own = runCatching { manager.getCameraCharacteristics(lens) }.getOrNull() ?: return@mapNotNull null
+            if (own.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)?.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_RAW) != true) return@mapNotNull null
+            largest(own.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP), ImageFormat.RAW_SENSOR)?.let { lens to it }
+        }
+        if (lenses.isEmpty()) return notOffered("a lens with its own RAW stream")
+        val fourThree = { sizes: Array<Size>? -> sizes.orEmpty().filter { abs(it.width * 3 - it.height * 4) <= 8 } }
+        // The app's preview: a 4:3 size up to 1920 wide; its analysis: 640 × 480
+        val preview = fourThree(map.getOutputSizes(SurfaceTexture::class.java)).filter { it.width <= 1920 }.maxByOrNull { area(it) } ?: return notOffered("a 4:3 preview size")
+        val analysis = Size(640, 480)
+        val hlgOffered = chars.get(CameraCharacteristics.REQUEST_AVAILABLE_DYNAMIC_RANGE_PROFILES)?.supportedProfiles?.contains(DynamicRangeProfiles.HLG10) == true
+        val sets = (1 until (1 shl lenses.size)).map { mask -> lenses.filterIndexed { i, _ -> mask and (1 shl i) != 0 } }.sortedBy { it.size }
+        return buildJsonObject {
+            put("lenses", buildJsonObject { lenses.forEach { (lens, size) -> put(lens, "${size.width}x${size.height}") } })
+            put("preview", "${preview.width}x${preview.height}")
+            for (hlg in listOf(true, false)) {
+                if (hlg && !hlgOffered) continue
+                val stillFormat = if (hlg) ImageFormat.JPEG_R else ImageFormat.JPEG
+                val still = fourThree(map.getOutputSizes(stillFormat)).maxByOrNull { area(it) } ?: continue
+                val profile = if (hlg) DynamicRangeProfiles.HLG10 else DynamicRangeProfiles.STANDARD
+                for (motion in listOf(false, true)) {
+                    val accepted = buildJsonArray {
+                        for (set in sets) {
+                            val outputs = buildList {
+                                add(OutputConfiguration(ImageFormat.PRIVATE, preview, HardwareBuffer.USAGE_GPU_SAMPLED_IMAGE or HardwareBuffer.USAGE_COMPOSER_OVERLAY).apply { dynamicRangeProfile = profile })
+                                add(OutputConfiguration(stillFormat, still))
+                                add(OutputConfiguration(if (hlg) ImageFormat.YCBCR_P010 else ImageFormat.YUV_420_888, analysis).apply { dynamicRangeProfile = profile })
+                                if (motion) add(OutputConfiguration(ImageFormat.PRIVATE, preview, HardwareBuffer.USAGE_VIDEO_ENCODE).apply { dynamicRangeProfile = profile; timestampBase = OutputConfiguration.TIMESTAMP_BASE_SENSOR })
+                                set.forEach { (lens, size) -> add(OutputConfiguration(ImageFormat.RAW_SENSOR, size).apply { setPhysicalCameraId(lens) }) }
+                            }
+                            add(buildJsonObject {
+                                put("lenses", set.joinToString("+") { it.first })
+                                put("supported", jsonOf(supported(id, outputs)))
+                            })
+                        }
+                    }
+                    put((if (hlg) "hlg_ultra_hdr" else "sdr_jpeg") + if (motion) "_motion" else "", accepted)
+                }
+            }
         }
     }
 
