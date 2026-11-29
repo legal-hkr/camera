@@ -477,18 +477,48 @@ private class Pass(
         return Phone(placement, sampled, curve)
     }
 
-    /** Our linear picture at the highlights' gain through the phone's tone curve ([Shaders.PHONE_CURVE]), as our own curve's value. */
+    /**
+     * Our linear picture at the highlights' gain through the phone's tone curve ([Shaders.PHONE_CURVE]), as our own curve's value: the curve on the
+     * log luminance's edge-aware base (a guided filter, radius [Guided.BASE_RADIUS], one channel per texture), the finer detail kept.
+     */
     private fun phoneCurve(rgb: Texture, short: Double, curve: Guided.Curve): Texture {
-        val out = gpu.texture(rgb.width, rgb.height, GLES30.GL_R32F)
-        gpu.run(Shaders.PHONE_CURVE, rgb.width, rgb.height, samplers = listOf(rgb), images = listOf(out)) {
+        val w = rgb.width
+        val h = rgb.height
+        val logs = gpu.texture(w, h, GLES30.GL_R32F)
+        val squares = gpu.texture(w, h, GLES30.GL_R32F)
+        gpu.run(Shaders.PHONE_LOG, w, h, samplers = listOf(rgb), images = listOf(logs, squares)) {
             float("gain", short.toFloat())
-            floats("knotX", curve.x.copyOf(Guided.CURVE_BINS))
-            floats("knotY", curve.y.copyOf(Guided.CURVE_BINS))
-            int("knots", curve.x.size)
-            float("lowSlope", curve.lowSlope)
-            float("highSlope", curve.highSlope)
             float("floorLevel", Guided.FLOOR)
-            ints("size", rgb.width, rgb.height)
+            ints("size", w, h)
+        }
+        val means = logs.use { box(it, Guided.BASE_RADIUS, GLES30.GL_R32F) }
+        val squareMeans = squares.use { box(it, Guided.BASE_RADIUS, GLES30.GL_R32F) }
+        val slope = gpu.texture(w, h, GLES30.GL_R32F)
+        val offset = gpu.texture(w, h, GLES30.GL_R32F)
+        means.use { m ->
+            squareMeans.use { s ->
+                gpu.run(Shaders.PHONE_BASE, w, h, samplers = listOf(m, s), images = listOf(slope, offset)) {
+                    float("eps", Guided.BASE_EPS)
+                    ints("size", w, h)
+                }
+            }
+        }
+        val slopes = slope.use { box(it, Guided.BASE_RADIUS, GLES30.GL_R32F) }
+        val offsets = offset.use { box(it, Guided.BASE_RADIUS, GLES30.GL_R32F) }
+        val out = gpu.texture(w, h, GLES30.GL_R32F)
+        slopes.use { a ->
+            offsets.use { b ->
+                gpu.run(Shaders.PHONE_CURVE, w, h, samplers = listOf(rgb, a, b), images = listOf(out)) {
+                    float("gain", short.toFloat())
+                    floats("knotX", curve.x.copyOf(Guided.CURVE_BINS))
+                    floats("knotY", curve.y.copyOf(Guided.CURVE_BINS))
+                    int("knots", curve.x.size)
+                    float("lowSlope", curve.lowSlope)
+                    float("highSlope", curve.highSlope)
+                    float("floorLevel", Guided.FLOOR)
+                    ints("size", w, h)
+                }
+            }
         }
         return out
     }
@@ -569,7 +599,7 @@ private class Pass(
     }
 
     /**
-     * The phone's detail on our picture: the tables fitted on quarter-size copies ([Guided.fitDetail]); our lightness (L*) as a Laplacian pyramid of
+     * The phone's detail on our picture: the tables fitted on half-size copies ([Guided.fitDetail]); our lightness (L*) as a Laplacian pyramid of
      * [Guided.LEVELS] octaves, each times its gain by the place's lightness and the octave's local amplitude, collapsed; the color follows the
      * luminance's change.
      */
@@ -577,10 +607,15 @@ private class Pass(
         val w = display.width
         val h = display.height
         mark("guide: detail fit")
-        val quarter = downMean(display, 4, luminance = false)
-        val qw = quarter.width
-        val qh = quarter.height
-        val tables = Guided.fitDetail(quarter.use { gpu.read(it, 3) }, phone.placement.sample(qw, qh), qw, qh)
+        // Our half-size copy's L* (as the prototype: the colors averaged, then L*), read back as one value a pixel
+        val copy = downMean(display, 1 shl Guided.FIT_SHIFT, luminance = false)
+        val cw = copy.width
+        val ch = copy.height
+        val ours = gpu.texture(cw, ch, GLES30.GL_R32F).use { l ->
+            copy.use { gpu.run(Shaders.DETAIL_LIGHTNESS, cw, ch, samplers = listOf(it), images = listOf(l)) { ints("size", cw, ch) } }
+            gpu.read(l, 1)
+        }
+        val tables = Guided.fitDetail(ours, phone.placement.lightness(cw, ch), cw, ch)
         val cells = Guided.L_CENTERS.size * Guided.A_CENTERS.size
         // Each octave's mean gain and the smallest (below 1: less detail than ours), for the report
         for (j in 0 until Guided.LEVELS) stats["detailGain$j"] = tables.copyOfRange(j * cells, (j + 1) * cells).average()

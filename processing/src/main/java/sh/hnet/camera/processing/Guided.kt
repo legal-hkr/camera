@@ -79,9 +79,16 @@ internal object Guided {
     const val CURVE_BINS = 64
     const val FLOOR = 1f / 65536
 
-    /** The octaves of the detail (a Laplacian pyramid's levels); the tables are fitted on quarter-size copies, whose octaves are the full picture's from the third. */
+    /**
+     * The octaves of the detail (a Laplacian pyramid's levels); the tables are fitted on half-size copies (the photo's size; quarter-size ones missed
+     * its finest detail), whose octaves are the full picture's from the second.
+     */
     const val LEVELS = 5
-    private const val FIT_SHIFT = 2
+    const val FIT_SHIFT = 1
+
+    /** The tone curve's base: a guided filter of the log luminance, this radius (pixels), edges over √[BASE_EPS] stops kept. */
+    const val BASE_RADIUS = 4
+    const val BASE_EPS = 0.25f
 
     /** The detail table's lightness (L*) and amplitude (L* units) bins: their edges for the fit, their centers for the lookup. */
     private val L_EDGES = floatArrayOf(0f, 20f, 35f, 50f, 65f, 80f, 101f)
@@ -111,6 +118,19 @@ internal object Guided {
          */
         fun sample(w: Int, h: Int): Sampled {
             val rgb = FloatArray(w * h * 3)
+            val inside = cells(w, h) { i, mean -> for (c in 0 until 3) rgb[i * 3 + c] = mean[c] }
+            return Sampled(w, h, rgb, inside)
+        }
+
+        /** As [sample], each cell's mean color as its CIELAB L* (one value a cell: a half-size grid's RGB took 37 MB). */
+        fun lightness(w: Int, h: Int): Sampled {
+            val values = FloatArray(w * h)
+            val inside = cells(w, h) { i, mean -> values[i] = lightnessOf(mean[0], mean[1], mean[2]) }
+            return Sampled(w, h, values, inside)
+        }
+
+        /** Each cell of a [w] × [h] grid inside the photo given its mean RGB ([take]); which cells are inside. */
+        private inline fun cells(w: Int, h: Int, take: (Int, FloatArray) -> Unit): BooleanArray {
             val inside = BooleanArray(w * h)
             val f = guide.subsample.toDouble()
             val stepX = scale * fullWidth / w / f
@@ -119,7 +139,7 @@ internal object Guided {
             val ky = kotlin.math.ceil(stepY).toInt().coerceAtLeast(1)
             val sum = FloatArray(3)
             for (v in 0 until h) {
-                // Registration.toGuide, inline (no pair per cell: a quarter-size grid has 780 000 cells)
+                // Registration.toGuide, inline (no pair per cell: a half-size grid has 3 million cells)
                 val gy = ((v + 0.5) * fullHeight / h - fullHeight / 2.0) * scale / f + (guide.height / 2.0 + ty / f) - 0.5
                 if (gy - stepY / 2 < -0.5 || gy + stepY / 2 > guide.height - 0.5) continue
                 for (u in 0 until w) {
@@ -129,13 +149,15 @@ internal object Guided {
                     inside[i] = true
                     sum.fill(0f)
                     for (b in 0 until ky) for (a in 0 until kx) Registration.bilinear(guide, gx + ((a + 0.5) / kx - 0.5) * stepX, gy + ((b + 0.5) / ky - 0.5) * stepY, sum)
-                    for (c in 0 until 3) rgb[i * 3 + c] = sum[c] / (kx * ky)
+                    for (c in 0 until 3) sum[c] /= kx * ky
+                    take(i, sum)
                 }
             }
-            return Sampled(w, h, rgb, inside)
+            return inside
         }
     }
 
+    /** The photo on a grid: [rgb] its RGB (three values a cell) or its L* (one), [inside] the cells within it. */
     class Sampled(val width: Int, val height: Int, val rgb: FloatArray, val inside: BooleanArray)
 
     /** The tone curve's knots (log2 of our linear luminance → log2 of the photo's) and its slopes beyond them. */
@@ -239,14 +261,15 @@ internal object Guided {
 
     /**
      * The detail's tables ([LEVELS] × [L_CENTERS] × [A_CENTERS], row by row): for each octave of the lightness the photo's local amplitude over ours (the
-     * median of their log ratio), by the place's lightness and our amplitude, 0.8–1.8; fitted on quarter-size copies – [ours] our picture after the
-     * colors and the light (RGB [w] × [h]), [photo] sampled on the same grid – the two finest octaves taking the finest fitted one's.
+     * median of their log ratio), by the place's lightness and our amplitude, 0.8–1.8; fitted on half-size copies – [ours] the L* of our picture after
+     * the colors and the light ([w] × [h]), [photo] the photo's L* on the same grid ([Placement.lightness]) – the finest octave taking the finest
+     * fitted one's.
      */
     fun fitDetail(ours: FloatArray, photo: Sampled, w: Int, h: Int): FloatArray {
         val levels = LEVELS - FIT_SHIFT
         val valid = erode(photo.inside, w, h, 4)
-        val (go, bo) = Pyramid.build(lightness(ours), w, h, levels)
-        val (gp, bp) = Pyramid.build(lightness(photo.rgb), w, h, levels)
+        val (go, bo) = Pyramid.build(ours, w, h, levels)
+        val (gp, bp) = Pyramid.build(photo.rgb, w, h, levels)
         val rows = L_CENTERS.size
         val columns = A_CENTERS.size
         val fitted = ArrayList<FloatArray>()
@@ -306,11 +329,11 @@ internal object Guided {
 
     private fun linearFromSrgb(e: Float): Double = if (e <= 0.04045f) e / 12.92 else ((e + 0.055) / 1.055).pow(2.4)
 
-    /** CIELAB L* (0–100) of display sRGB pixels, from their linear luminance. */
-    private fun lightness(rgb: FloatArray): FloatArray = FloatArray(rgb.size / 3) { i ->
-        val y = max(LUMA[0] * linearFromSrgb(rgb[i * 3].coerceIn(0f, 1f)) + LUMA[1] * linearFromSrgb(rgb[i * 3 + 1].coerceIn(0f, 1f)) + LUMA[2] * linearFromSrgb(rgb[i * 3 + 2].coerceIn(0f, 1f)), 0.0)
+    /** CIELAB L* (0–100) of a display sRGB color, from its linear luminance (the GPU's [Shaders.DETAIL_LIGHTNESS]). */
+    private fun lightnessOf(r: Float, g: Float, b: Float): Float {
+        val y = max(LUMA[0] * linearFromSrgb(r.coerceIn(0f, 1f)) + LUMA[1] * linearFromSrgb(g.coerceIn(0f, 1f)) + LUMA[2] * linearFromSrgb(b.coerceIn(0f, 1f)), 0.0)
         val f = if (y > 0.008856) Math.cbrt(y) else 7.787 * y + 16.0 / 116
-        (116 * f - 16).toFloat()
+        return (116 * f - 16).toFloat()
     }
 
     /** An octave's local amplitude: the root of its square blurred (σ [AMPLITUDE_SIGMA]), plus 0.001. */

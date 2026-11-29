@@ -737,13 +737,52 @@ void main() {
 }
 """
 
+    /** D45 A: the log luminance (log2, held at [floorLevel]) of our linear picture at the highlights' gain, and its square, for its guided filter. */
+    const val PHONE_LOG = HEAD + GRID + """
+layout(binding = 0) uniform sampler2D rgb;
+layout(r32f, binding = 0) writeonly uniform highp image2D logs;
+layout(r32f, binding = 1) writeonly uniform highp image2D squares;
+uniform float gain;
+uniform float floorLevel;
+uniform ivec2 size;
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= size.x || p.y >= size.y) return;
+    float l = log2(max(dot(texelFetch(rgb, p, 0).rgb * gain, LUMA), floorLevel));
+    imageStore(logs, p, vec4(l));
+    imageStore(squares, p, vec4(l * l));
+}
+"""
+
+    /** The guided filter's coefficients (a, b) of the log luminance by itself, from its box means and those of its square: edges over √eps kept. */
+    const val PHONE_BASE = HEAD + GRID + """
+layout(binding = 0) uniform sampler2D means;
+layout(binding = 1) uniform sampler2D squareMeans;
+layout(r32f, binding = 0) writeonly uniform highp image2D slope;
+layout(r32f, binding = 1) writeonly uniform highp image2D offset;
+uniform float eps;
+uniform ivec2 size;
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= size.x || p.y >= size.y) return;
+    float m = texelFetch(means, p, 0).r;
+    float variance = texelFetch(squareMeans, p, 0).r - m * m;
+    float a = variance / (variance + eps);
+    imageStore(slope, p, vec4(a));
+    imageStore(offset, p, vec4(m - a * m));
+}
+"""
+
     /**
-     * D45 A (29 Nov 2026): the tone curve fitted to the phone's photo, in place of our own tone mapping – our linear luminance at the highlights' gain
-     * through the knots (log2 to log2, linear between them, the end slopes beyond), at most white; written sRGB-encoded as [CURVE]'s value is, for
-     * [TONE_OUT].
+     * D45 A (29 Nov 2026): the tone curve fitted to the phone's photo, in place of our own tone mapping. It takes the edge-aware base of our log
+     * luminance at the highlights' gain (the guided filter's box-averaged coefficients) through the knots (log2 to log2, linear between them, the end
+     * slopes beyond), the finer detail added back as the scene has it – pixel by pixel the curve's flat top left a sunny view's fine contrast at half
+     * ours. At most white; written sRGB-encoded as [CURVE]'s value is, for [TONE_OUT].
      */
     const val PHONE_CURVE = HEAD + GRID + """
 layout(binding = 0) uniform sampler2D rgb;
+layout(binding = 1) uniform sampler2D slope;
+layout(binding = 2) uniform sampler2D offset;
 layout(r32f, binding = 0) writeonly uniform highp image2D dst;
 uniform float gain;
 uniform float knotX[64];
@@ -758,29 +797,32 @@ void main() {
     if (p.x >= size.x || p.y >= size.y) return;
     float lum = dot(texelFetch(rgb, p, 0).rgb * gain, LUMA);
     float l = log2(max(lum, floorLevel));
+    float base = texelFetch(slope, p, 0).r * l + texelFetch(offset, p, 0).r;
     float mapped;
-    if (l < knotX[0]) {
-        mapped = knotY[0] + (l - knotX[0]) * lowSlope;
-    } else if (l > knotX[knots - 1]) {
-        mapped = knotY[knots - 1] + (l - knotX[knots - 1]) * highSlope;
+    if (base < knotX[0]) {
+        mapped = knotY[0] + (base - knotX[0]) * lowSlope;
+    } else if (base > knotX[knots - 1]) {
+        mapped = knotY[knots - 1] + (base - knotX[knots - 1]) * highSlope;
     } else {
         int lo = 0;
         int hi = knots - 1;
         while (hi - lo > 1) {
             int mid = (lo + hi) / 2;
-            if (knotX[mid] <= l) lo = mid; else hi = mid;
+            if (knotX[mid] <= base) lo = mid; else hi = mid;
         }
         float span = knotX[hi] - knotX[lo];
-        mapped = span > 0.0 ? mix(knotY[lo], knotY[hi], (l - knotX[lo]) / span) : knotY[lo];
+        mapped = span > 0.0 ? mix(knotY[lo], knotY[hi], (base - knotX[lo]) / span) : knotY[lo];
     }
     // TONE_OUT divides by the luminance held at 1e-6, the prototype by the luminance held at the floor: below the floor (black's noise) the value
     // makes up the difference, or the curve's lift there would multiply the noise 15 times over
-    imageStore(dst, p, vec4(srgb(min(exp2(mapped), 1.0) * max(lum, 1e-6) / max(lum, floorLevel))));
+    imageStore(dst, p, vec4(srgb(min(exp2(mapped + l - base), 1.0) * max(lum, 1e-6) / max(lum, floorLevel))));
 }
 """
 
     /** The phone's look's programs, compiled with the warm-up (it develops without a photo of the phone). */
-    val PHONE_PROGRAMS: List<String> get() = listOf(PHONE_CURVE, PHONE_APPLY, DETAIL_LIGHTNESS, DETAIL_SQUARE, DETAIL_COLLAPSE, DETAIL_FINISH, pyrDown("r32f"))
+    val PHONE_PROGRAMS: List<String> get() = listOf(
+        PHONE_LOG, PHONE_BASE, PHONE_CURVE, PHONE_APPLY, DETAIL_LIGHTNESS, DETAIL_SQUARE, DETAIL_COLLAPSE, DETAIL_FINISH, pyrDown("r32f"), boxDirect("r32f"),
+    )
 
     /**
      * D45 A: the finished picture through the global color table fitted to the phone's photo (trilinear), then the light the curve left over – the grid's
