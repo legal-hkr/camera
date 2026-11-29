@@ -253,8 +253,13 @@ class QualityTests(context: Context, private val preview: PreviewHost) {
     }
 
     // The camera's own photo (Ultra HDR where offered) at a zoom ratio, with the lens it chose
+    /**
+     * The camera's own photo at [zoom], saved as [name]. [zsl]: taken as the app takes its development's reference – from the camera's buffer of frames,
+     * JPEG quality 90 – not as a fresh still at 95.
+     */
     private suspend fun photo(
-        device: CameraDevice, thread: CameraThread, surface: Surface, chars: CameraCharacteristics, zoom: Float, folder: String, name: String, keep: ((ByteArray) -> Unit)? = null,
+        device: CameraDevice, thread: CameraThread, surface: Surface, chars: CameraCharacteristics, zoom: Float, folder: String, name: String, zsl: Boolean = false,
+        keep: ((ByteArray) -> Unit)? = null,
     ): JsonObject {
         val map = map(chars)
         val format = if (largest(map, ImageFormat.JPEG_R) != null) ImageFormat.JPEG_R else ImageFormat.JPEG
@@ -269,7 +274,8 @@ class QualityTests(context: Context, private val preview: PreviewHost) {
                     addTarget(queue.reader.surface)
                     set(CaptureRequest.CONTROL_ZOOM_RATIO, zoom)
                     set(CaptureRequest.JPEG_ORIENTATION, chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0)
-                    set(CaptureRequest.JPEG_QUALITY, 95.toByte())
+                    set(CaptureRequest.JPEG_QUALITY, (if (zsl) 90 else 95).toByte())
+                    if (zsl) set(CaptureRequest.CONTROL_ENABLE_ZSL, true)
                 }
                 val result = session.captureOnce(request.build(), thread)
                 val bytes = queue.next().use { it.compressedBytes() }
@@ -594,6 +600,8 @@ class QualityTests(context: Context, private val preview: PreviewHost) {
                     put("folder", "${Media.REPORT_DIR}/$folder")
                     val reference = photo(device, thread, surface, chars, 1f, folder, "z1.0_camera.jpg") { cameraJpeg = it }
                     put("camera", reference)
+                    // The same moment as the app takes its reference (D45 in the app came out blurred where the diagnostics' did not)
+                    put("cameraZsl", runCatching { photo(device, thread, surface, chars, 1f, folder, "z1.0_camera_zsl.jpg", zsl = true) }.getOrElse { buildJsonObject { put("error", it.toString()) } })
                     val active = reference["activePhysicalId"]?.let { (it as? JsonPrimitive)?.content }
                     val lens = lenses.firstOrNull { it.id == active } ?: lenses.minBy { abs(ln(it.zoom)) }
                     put("lens", lens.id)
