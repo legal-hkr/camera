@@ -265,7 +265,7 @@ class SeriesTaken(
     val focalLength: Float?,
     val focalLength35: Int?,
     /**
-     * The camera's own photo of the moment (its JPEG, lying as the sensor does: no turn asked), whose colors and light the development takes (D39); null
+     * The camera's own photo of the moment (its JPEG, lying as the sensor does: no turn asked), whose tones and colors the development takes (D39, D45); null
      * when it wasn't asked for, completed with null when it didn't come.
      */
     val guide: Deferred<ByteArray?>? = null,
@@ -385,7 +385,7 @@ class CameraEngine(context: Context) {
     private var lockJob: Job? = null
     /** A still being taken: the session isn't closed under it (leaving right after the shutter still saves the photo). */
     private var capture: CompletableDeferred<Unit>? = null
-    /** The camera's own photo for a series' colors (D39) still being made: the next shot and the session's close wait for it (it shares the still's reader). */
+    /** The camera's own photo for a series' tones and colors (D39, D45) still being made: the next shot and the session's close wait for it (it shares the still's reader). */
     private var guiding: Job? = null
     /** How long the still in flight may take, fixed when it was asked for (Pro's time may change meanwhile). */
     private var captureTimeoutMs = STILL_TIMEOUT_MS
@@ -1393,7 +1393,7 @@ class CameraEngine(context: Context) {
     }
 
     /**
-     * D39 A: the camera's own photo of the moment, for the series' colors and light – from its buffer of frames where it has one (the frames just before
+     * D39 A: the camera's own photo of the moment, for the series' tones and colors (D45) – from its buffer of frames where it has one (the frames just before
      * the press: no wait for the series), else the next frame; only the still's reader, no turn (it lies as the series' raw frames do), no flash. Its
      * image is collected in the background ([guiding]); the deferred gets its JPEG, or null when it didn't come.
      */

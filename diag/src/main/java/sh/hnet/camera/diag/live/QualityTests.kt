@@ -656,11 +656,11 @@ class QualityTests(context: Context, private val preview: PreviewHost) {
     }
 
     /**
-     * The camera's photo as the development's guide (D39): a quarter of its size, lying as the sensor does – the photo was asked for upright, so a camera
+     * The camera's photo as the development's guide (D45): half its size, lying as the sensor does – the photo was asked for upright, so a camera
      * that turned its pixels (EXIF says normal) is turned back; one that only wrote the turn into the EXIF is as the sensor already.
      */
     private fun guideOf(jpeg: ByteArray, sensorOrientation: Int): GuideImage? = runCatching {
-        val decoded = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size, BitmapFactory.Options().apply { inSampleSize = 4 }) ?: return null
+        val decoded = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size, BitmapFactory.Options().apply { inSampleSize = 2 }) ?: return null
         val exif = ExifInterface(ByteArrayInputStream(jpeg)).getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
         val turned = exif == ExifInterface.ORIENTATION_NORMAL || exif == ExifInterface.ORIENTATION_UNDEFINED
         val bitmap = if (turned && sensorOrientation % 360 != 0) {
@@ -670,7 +670,7 @@ class QualityTests(context: Context, private val preview: PreviewHost) {
         }
         // The bytes as decoded (getPixels would convert a Display P3 photo to sRGB)
         val bytes = ByteBuffer.allocate(bitmap.byteCount).also { bitmap.copyPixelsToBuffer(it) }.array()
-        GuideImage.fromRgba(bytes, bitmap.width, bitmap.height, subsample = 4).also { bitmap.recycle() }
+        GuideImage.fromRgba(bytes, bitmap.width, bitmap.height, subsample = 2).also { bitmap.recycle() }
     }.getOrNull()
 
     /** Why a RAW frame can't be described for the development (what [FrameMeta.from] needs): the size, the color filter, the neutral point. */
@@ -697,7 +697,7 @@ class QualityTests(context: Context, private val preview: PreviewHost) {
                 processSteps.edit(commit = true) { putString("step", "$frames frames: $step (GPU memory held: ${bytes / 1_000_000} MB)") }
             }, guide = guide?.let { { it } }, keepUnguided = true) to developer.renderer
         }
-        // Our own development as the prototype's develop.py makes it (gpucheck compares the two), and with the camera's colors (D39) next to it
+        // Our own development as the prototype's develop.py makes it (gpucheck compares the two), and with the camera's tones and colors (D45) next to it
         val own = developed.unguided?.takeIf { developed.guided }
         if (own != null) {
             processSteps.edit(commit = true) { putString("step", "saving z1.0_ev0_merged_gpu.png") }

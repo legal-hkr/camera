@@ -127,7 +127,7 @@ class PhotoProcessor(private val context: Context) {
             try {
                 val gpu = developer() ?: return@withContext null
                 val done = HashSet<String>()
-                // The camera's own photo (D39) decoded meanwhile, waited for only once the picture is finished
+                // The camera's own photo (D45) decoded meanwhile, waited for only once the exposure is known
                 val photo = taken.guide?.let { pending -> async(Dispatchers.Default) { pending.await()?.let { guideOf(it, taken.zoom) } } }
                 var photoCame = false
                 val guide = photo?.let { { runBlocking { withTimeoutOrNull(GUIDE_DECODE_MS) { it.await() } }.also { image -> photoCame = image != null } } }
@@ -137,7 +137,7 @@ class PhotoProcessor(private val context: Context) {
                 }, guide)
                 if (developed.fallback) Log.w(TAG, "Series developed from its reference frame alone")
                 val colors = when {
-                    developed.guided -> "phone's colors"
+                    developed.guided -> "phone's tones"
                     photo == null -> "no phone photo"
                     photoCame -> "phone photo not matched"
                     else -> "phone photo missing"
@@ -209,7 +209,7 @@ class PhotoProcessor(private val context: Context) {
     }
 
     /**
-     * The camera's own JPEG as the development's [GuideImage]: a quarter of its size (the decoder's own subsampling), its values as stored (no conversion
+     * The camera's own JPEG as the development's [GuideImage]: half its size (the decoder's own subsampling), its values as stored (no conversion
      * to another color space: the prototype compared them so), lying as stored (the camera was asked for no turn).
      */
     private fun guideOf(jpeg: ByteArray, zoom: Double): GuideImage? = runCatching {
@@ -323,8 +323,8 @@ class PhotoProcessor(private val context: Context) {
         /** Series at once (LOGIKA §38.1 p. 10): the frames of each wait on the GPU (about 200 MB). */
         const val MAX_QUEUED = 3
 
-        /** The camera's own photo for the colors (D39) at a quarter of its size, and how long its decoding may still be waited for. */
-        const val GUIDE_SUBSAMPLE = 4
+        /** The camera's own photo for the tones, colors and detail (D45) at half its size, and how long its decoding may still be waited for. */
+        const val GUIDE_SUBSAMPLE = 2
         const val GUIDE_DECODE_MS = 3_000L
 
         /** The battery's level at or below which photos stay the camera's own (unless charging). */
@@ -337,7 +337,7 @@ class PhotoProcessor(private val context: Context) {
         /** Where each step of the development starts, as a share of it (from the steps' times on the Pixel 9 Pro). */
         val STEPS = mapOf(
             "merge" to 0.02f, "unplane" to 0.33f, "normalize" to 0.33f, "cells" to 0.34f, "neutral" to 0.36f, "demosaic" to 0.37f, "warp" to 0.39f,
-            "exposure" to 0.40f, "fusion" to 0.42f, "curve" to 0.46f, "tone" to 0.64f, "finish" to 0.66f, "guide" to 0.88f, "output" to 0.95f,
+            "exposure" to 0.40f, "place" to 0.41f, "fusion" to 0.42f, "curve" to 0.46f, "tone" to 0.64f, "finish" to 0.66f, "guide" to 0.88f, "output" to 0.95f,
         )
     }
 }

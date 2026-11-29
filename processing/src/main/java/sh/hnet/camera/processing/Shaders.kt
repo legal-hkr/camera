@@ -472,10 +472,10 @@ void main() {
 }
 """
 
-    /** One level of a Gaussian pyramid from the one below (OpenCV's pyrDown: 5 × 5 binomial, size halved rounding up). */
-    const val PYR_DOWN = HEAD + GRID + """
+    /** One level of a Gaussian pyramid from the one below (OpenCV's pyrDown: 5 × 5 binomial, size halved rounding up), stored as FORMAT. */
+    private const val PYR_DOWN_TEMPLATE = HEAD + GRID + """
 layout(binding = 0) uniform sampler2D src;
-layout(rgba16f, binding = 0) writeonly uniform highp image2D dst;
+layout(FORMAT, binding = 0) writeonly uniform highp image2D dst;
 uniform ivec2 srcSize;
 uniform ivec2 outSize;
 void main() {
@@ -492,6 +492,8 @@ void main() {
     imageStore(dst, p, sum / 256.0);
 }
 """
+
+    fun pyrDown(format: String) = PYR_DOWN_TEMPLATE.replace("FORMAT", format)
 
     /**
      * OpenCV's pyrUp at one output pixel: along each axis an even output takes (1, 6, 1) / 8 of the source around it, an odd one (½, ½); the left and top
@@ -735,37 +737,67 @@ void main() {
 }
 """
 
-    /** D39: the finished picture's lightness and its square, for the guided filter that splits it into a smooth base and the detail. */
-    const val GUIDE_MOMENTS = HEAD + GRID + """
-layout(binding = 0) uniform sampler2D display;
-layout(rgba32f, binding = 0) writeonly uniform highp image2D dst;
+    /**
+     * D45 A (29 Nov 2026): the tone curve fitted to the phone's photo, in place of our own tone mapping – our linear luminance at the highlights' gain
+     * through the knots (log2 to log2, linear between them, the end slopes beyond), at most white; written sRGB-encoded as [CURVE]'s value is, for
+     * [TONE_OUT].
+     */
+    const val PHONE_CURVE = HEAD + GRID + """
+layout(binding = 0) uniform sampler2D rgb;
+layout(r32f, binding = 0) writeonly uniform highp image2D dst;
+uniform float gain;
+uniform float knotX[64];
+uniform float knotY[64];
+uniform int knots;
+uniform float lowSlope;
+uniform float highSlope;
+uniform float floorLevel;
 uniform ivec2 size;
 void main() {
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
     if (p.x >= size.x || p.y >= size.y) return;
-    float l = dot(texelFetch(display, p, 0).rgb, LUMA);
-    imageStore(dst, p, vec4(l, l * l, 0.0, 0.0));
+    float lum = dot(texelFetch(rgb, p, 0).rgb * gain, LUMA);
+    float l = log2(max(lum, floorLevel));
+    float mapped;
+    if (l < knotX[0]) {
+        mapped = knotY[0] + (l - knotX[0]) * lowSlope;
+    } else if (l > knotX[knots - 1]) {
+        mapped = knotY[knots - 1] + (l - knotX[knots - 1]) * highSlope;
+    } else {
+        int lo = 0;
+        int hi = knots - 1;
+        while (hi - lo > 1) {
+            int mid = (lo + hi) / 2;
+            if (knotX[mid] <= l) lo = mid; else hi = mid;
+        }
+        float span = knotX[hi] - knotX[lo];
+        mapped = span > 0.0 ? mix(knotY[lo], knotY[hi], (l - knotX[lo]) / span) : knotY[lo];
+    }
+    // TONE_OUT divides by the luminance held at 1e-6, the prototype by the luminance held at the floor: below the floor (black's noise) the value
+    // makes up the difference, or the curve's lift there would multiply the noise 15 times over
+    imageStore(dst, p, vec4(srgb(min(exp2(mapped), 1.0) * max(lum, 1e-6) / max(lum, floorLevel))));
 }
 """
 
+    /** The phone's look's programs, compiled with the warm-up (it develops without a photo of the phone). */
+    val PHONE_PROGRAMS: List<String> get() = listOf(PHONE_CURVE, PHONE_APPLY, DETAIL_LIGHTNESS, DETAIL_SQUARE, DETAIL_COLLAPSE, DETAIL_FINISH, pyrDown("r32f"))
+
     /**
-     * D39 A (28 Nov 2026), the prototype's `two_stage` at full size: our picture split into a smooth base (the guided filter's box means of a and b)
-     * and its detail; the base through the global color table (trilinear) and the lightness grid (trilinear over place and brightness: the phone's local
-     * light); the detail added back scaled as the light changed (0.5–1.5); blended by how sure the place is (the small map stretched as OpenCV's linear
-     * resize) with the whole picture's affine transform of our picture.
+     * D45 A: the finished picture through the global color table fitted to the phone's photo (trilinear), then the light the curve left over – the grid's
+     * lightness at the place and brightness (trilinear) over ours, at most [stops] either way, weighed by the fade (the small map stretched as OpenCV's
+     * linear resize).
      */
-    const val GUIDE_APPLY = HEAD + GRID + """
+    const val PHONE_APPLY = HEAD + GRID + """
 layout(binding = 0) uniform sampler2D display;
-layout(binding = 1) uniform sampler2D coefficients;
-layout(binding = 2) uniform sampler2D lut;
-layout(binding = 3) uniform sampler2D light;
-layout(binding = 4) uniform sampler2D sure;
+layout(binding = 1) uniform sampler2D lut;
+layout(binding = 2) uniform sampler2D light;
+layout(binding = 3) uniform sampler2D fade;
 layout(rgba32f, binding = 0) writeonly uniform highp image2D dst;
 uniform ivec2 size;
-uniform ivec2 sureSize;
+uniform ivec2 fadeSize;
 uniform ivec3 grid;
 uniform int lutSize;
-uniform vec4 safe[3];
+uniform float stops;
 vec3 table(vec3 c) {
     vec3 pos = clamp(c, 0.0, 1.0) * float(lutSize - 1);
     ivec3 i0 = ivec3(floor(pos));
@@ -797,39 +829,134 @@ float lightness(ivec2 p, float l) {
     }
     return clamp(total, 0.0, 1.0);
 }
-float sureAt(ivec2 p) {
-    vec2 at = (vec2(p) + 0.5) * vec2(sureSize) / vec2(size) - 0.5;
+float fadeAt(ivec2 p) {
+    vec2 at = (vec2(p) + 0.5) * vec2(fadeSize) / vec2(size) - 0.5;
     vec2 base = floor(at);
     vec2 f = at - base;
     ivec2 i0 = ivec2(base);
-    ivec2 a = clamp(i0, ivec2(0), sureSize - 1);
-    ivec2 b = clamp(i0 + 1, ivec2(0), sureSize - 1);
+    ivec2 a = clamp(i0, ivec2(0), fadeSize - 1);
+    ivec2 b = clamp(i0 + 1, ivec2(0), fadeSize - 1);
     if (at.x < 0.0) f.x = 0.0;
     if (at.y < 0.0) f.y = 0.0;
-    if (i0.x >= sureSize.x - 1) f.x = 0.0;
-    if (i0.y >= sureSize.y - 1) f.y = 0.0;
-    float top = mix(texelFetch(sure, ivec2(a.x, a.y), 0).r, texelFetch(sure, ivec2(b.x, a.y), 0).r, f.x);
-    float bottom = mix(texelFetch(sure, ivec2(a.x, b.y), 0).r, texelFetch(sure, ivec2(b.x, b.y), 0).r, f.x);
+    if (i0.x >= fadeSize.x - 1) f.x = 0.0;
+    if (i0.y >= fadeSize.y - 1) f.y = 0.0;
+    float top = mix(texelFetch(fade, ivec2(a.x, a.y), 0).r, texelFetch(fade, ivec2(b.x, a.y), 0).r, f.x);
+    float bottom = mix(texelFetch(fade, ivec2(a.x, b.y), 0).r, texelFetch(fade, ivec2(b.x, b.y), 0).r, f.x);
     return mix(top, bottom, f.y);
 }
 void main() {
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
     if (p.x >= size.x || p.y >= size.y) return;
-    vec3 ours = texelFetch(display, p, 0).rgb;
-    float l = dot(ours, LUMA);
-    vec2 ab = texelFetch(coefficients, p, 0).xy;
-    float detail = l - (ab.x * l + ab.y);
-    vec3 base = clamp(ours - detail, 0.0, 1.0);
-    vec3 colored = table(base);
-    float cl = dot(colored, LUMA);
-    float gain = lightness(p, cl) / max(cl, 1e-3);
-    vec3 mapped = clamp(colored * gain, 0.0, 1.0);
-    float scale = clamp(dot(mapped, LUMA) / max(dot(base, LUMA), 1e-3), 0.5, 1.5);
-    vec3 local = clamp(mapped + detail * scale, 0.0, 1.0);
-    vec4 x = vec4(ours, 1.0);
-    vec3 whole = clamp(vec3(dot(x, safe[0]), dot(x, safe[1]), dot(x, safe[2])), 0.0, 1.0);
-    float s = sureAt(p);
-    imageStore(dst, p, vec4(s * local + (1.0 - s) * whole, 1.0));
+    vec3 c = table(texelFetch(display, p, 0).rgb);
+    float y = max(dot(c, LUMA), 1e-3);
+    float g = clamp(log2(max(lightness(p, y), 1e-3) / y), -stops, stops);
+    imageStore(dst, p, vec4(clamp(c * exp2(g * fadeAt(p)), 0.0, 1.0), 1.0));
+}
+"""
+
+    /** D45 A, the detail: the display picture's CIELAB L* (0–100, from its linear luminance), the base of the lightness' pyramid. */
+    const val DETAIL_LIGHTNESS = HEAD + GRID + """
+layout(binding = 0) uniform sampler2D display;
+layout(r32f, binding = 0) writeonly uniform highp image2D dst;
+uniform ivec2 size;
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= size.x || p.y >= size.y) return;
+    vec3 c = clamp(texelFetch(display, p, 0).rgb, 0.0, 1.0);
+    float y = max(dot(vec3(linearFromSrgb(c.r), linearFromSrgb(c.g), linearFromSrgb(c.b)), LUMA), 0.0);
+    float f = y > 0.008856 ? pow(y, 1.0 / 3.0) : 7.787 * y + 16.0 / 116.0;
+    imageStore(dst, p, vec4(116.0 * f - 16.0));
+}
+"""
+
+    /** An octave of the lightness squared (this level minus the next one up-sampled), for its local amplitude. */
+    const val DETAIL_SQUARE = HEAD + GRID + UP + """
+layout(binding = 0) uniform sampler2D level;
+layout(binding = 1) uniform sampler2D coarser;
+layout(r32f, binding = 0) writeonly uniform highp image2D dst;
+uniform ivec2 size;
+uniform ivec2 coarserSize;
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= size.x || p.y >= size.y) return;
+    float band = texelFetch(level, p, 0).r - up(coarser, p, coarserSize).r;
+    imageStore(dst, p, vec4(band * band));
+}
+"""
+
+    /**
+     * One step of collapsing the lightness' pyramid with the phone's detail: the coarser result up-sampled plus this level's octave times its gain – the
+     * table (lightness rows × amplitude columns, bilinear between their centers, held at the ends) at the place's lightness (the base level stretched
+     * as OpenCV's linear resize) and the octave's amplitude (the root of its blurred square, plus 0.001).
+     */
+    const val DETAIL_COLLAPSE = HEAD + GRID + UP + """
+layout(binding = 0) uniform sampler2D level;
+layout(binding = 1) uniform sampler2D coarser;
+layout(binding = 2) uniform sampler2D collapsed;
+layout(binding = 3) uniform sampler2D squared;
+layout(binding = 4) uniform sampler2D baseLevel;
+layout(r32f, binding = 0) writeonly uniform highp image2D dst;
+uniform ivec2 size;
+uniform ivec2 coarserSize;
+uniform ivec2 baseSize;
+uniform float table[24];
+uniform float lightAt[6];
+uniform float amplitudeAt[4];
+float baseAt(ivec2 p) {
+    vec2 at = (vec2(p) + 0.5) * vec2(baseSize) / vec2(size) - 0.5;
+    vec2 b = floor(at);
+    vec2 f = at - b;
+    ivec2 i0 = ivec2(b);
+    ivec2 a = clamp(i0, ivec2(0), baseSize - 1);
+    ivec2 c = clamp(i0 + 1, ivec2(0), baseSize - 1);
+    if (at.x < 0.0) f.x = 0.0;
+    if (at.y < 0.0) f.y = 0.0;
+    if (i0.x >= baseSize.x - 1) f.x = 0.0;
+    if (i0.y >= baseSize.y - 1) f.y = 0.0;
+    float top = mix(texelFetch(baseLevel, ivec2(a.x, a.y), 0).r, texelFetch(baseLevel, ivec2(c.x, a.y), 0).r, f.x);
+    float bottom = mix(texelFetch(baseLevel, ivec2(a.x, c.y), 0).r, texelFetch(baseLevel, ivec2(c.x, c.y), 0).r, f.x);
+    return mix(top, bottom, f.y);
+}
+// NumPy's interp onto the indices 0 … n − 1 of increasing centers (held at the ends)
+float position(float v, float centers[6], int n) {
+    if (v <= centers[0]) return 0.0;
+    for (int i = 1; i < n; i++) if (v <= centers[i]) return float(i - 1) + (v - centers[i - 1]) / (centers[i] - centers[i - 1]);
+    return float(n - 1);
+}
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= size.x || p.y >= size.y) return;
+    float band = texelFetch(level, p, 0).r - up(coarser, p, coarserSize).r;
+    float amplitude = sqrt(max(texelFetch(squared, p, 0).r, 0.0)) + 1e-3;
+    float fi = position(baseAt(p), lightAt, 6);
+    float logs[6] = float[6](log(amplitudeAt[0]), log(amplitudeAt[1]), log(amplitudeAt[2]), log(amplitudeAt[3]), 0.0, 0.0);
+    float fj = position(log(amplitude), logs, 4);
+    int i0 = min(int(floor(fi)), 4);
+    int j0 = min(int(floor(fj)), 2);
+    float di = fi - float(i0);
+    float dj = fj - float(j0);
+    float gain = table[i0 * 4 + j0] * (1.0 - di) * (1.0 - dj) + table[(i0 + 1) * 4 + j0] * di * (1.0 - dj)
+        + table[i0 * 4 + j0 + 1] * (1.0 - di) * dj + table[(i0 + 1) * 4 + j0 + 1] * di * dj;
+    imageStore(dst, p, vec4(up(collapsed, p, coarserSize).r + gain * band));
+}
+"""
+
+    /** The new lightness (0–100) back into the picture: each channel's linear value times the luminance's change, sRGB-encoded. */
+    const val DETAIL_FINISH = HEAD + GRID + """
+layout(binding = 0) uniform sampler2D display;
+layout(binding = 1) uniform sampler2D lightness;
+layout(rgba32f, binding = 0) writeonly uniform highp image2D dst;
+uniform ivec2 size;
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= size.x || p.y >= size.y) return;
+    float l = clamp(texelFetch(lightness, p, 0).r, 0.0, 100.0);
+    float fy = (l + 16.0) / 116.0;
+    float target = fy > 0.206893 ? fy * fy * fy : (fy - 16.0 / 116.0) / 7.787;
+    vec3 c = clamp(texelFetch(display, p, 0).rgb, 0.0, 1.0);
+    vec3 lin = vec3(linearFromSrgb(c.r), linearFromSrgb(c.g), linearFromSrgb(c.b));
+    vec3 out3 = lin * (target / max(dot(lin, LUMA), 1e-6));
+    imageStore(dst, p, vec4(srgb(out3.r), srgb(out3.g), srgb(out3.b), 1.0));
 }
 """
 

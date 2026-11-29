@@ -34,7 +34,7 @@ class Developed(
     var fallback: Boolean = false
         internal set
 
-    /** The phone's own photo gave the colors and the light (D39); false when there was none or it couldn't be matched to ours. */
+    /** The phone's own photo gave the tones, the colors and the detail (D45); false when there was none or it couldn't be matched to ours. */
     var guided: Boolean = false
         internal set
 
@@ -175,8 +175,8 @@ class Developer(private val cache: File? = null) : AutoCloseable {
      * [series] (one frame, or a series of the same size and exposure) developed with [look]: a series is merged first (the sharpest of its first three the
      * reference, whose metadata the development takes). [progress] hears each step's name and the GPU memory the development holds as it starts (on the
      * GPU's thread). A series whose merge fails is developed again from its reference frame alone ([Developed.fallback]). The series is closed by it.
-     * [guide]: the phone's own photo of the moment, whose colors and light the picture takes (D39), asked for (on the GPU's thread, which may wait for
-     * it) only once the picture is finished; [keepUnguided] keeps our own development too.
+     * [guide]: the phone's own photo of the moment, whose tones, colors and detail the picture takes (D45), asked for (on the GPU's thread, which may
+     * wait for it) only once the exposure is known; [keepUnguided] develops our own picture too.
      */
     fun develop(
         series: Series, look: Look = Look(), progress: (step: String, gpuBytes: Long) -> Unit = { _, _ -> }, guide: (() -> GuideImage?)? = null, keepUnguided: Boolean = false,
@@ -244,6 +244,11 @@ class Developer(private val cache: File? = null) : AutoCloseable {
             }
             develop(series)
         }
+        // The phone's look's programs too: the warm-up has no photo of the phone (a program the driver refuses only fails that step, later)
+        executor.submit {
+            gpu.prepare(Shaders.PHONE_PROGRAMS)
+            gpu.error()
+        }.get()
     }
 
     /** [frames] (one, or a series of the same size) uploaded and developed: the computer comparison's way in (packed rows). */
@@ -370,52 +375,28 @@ private class Pass(
         stats["short"] = short
         stats["ratio"] = ratio
 
-        val fused = timed("fusionMs") { fuse(rgb, short, ratio) }
-        val curve = timed("curveMs") { fused.use { curve(it, blackPercentile) } }
-        val (display, noise) = timed("toneMs") {
-            curve.use { c ->
-                val d = gpu.texture(cw, ch, GLES30.GL_RGBA16F)
-                val n = gpu.texture(cw, ch, GLES30.GL_R32F)
-                val averaged = averagedFrames()
-                rgb.use {
-                    averaged.use { a ->
-                        gpu.run(Shaders.TONE_OUT, cw, ch, samplers = listOf(it, c, a), images = listOf(d, n)) {
-                            float("gain", short.toFloat())
-                            float("noiseS", meta.noiseS.toFloat())
-                            float("noiseO", meta.noiseO.toFloat())
-                            float("frames", frames.toFloat())
-                            int("perTile", if (a.width > 1 || a.height > 1) 1 else 0)
-                            ints("tiles", a.width, a.height)
-                            ints("size", cw, ch)
-                        }
-                    }
-                }
-                d to n
-            }
-        }
-        var unguided: ByteBuffer? = null
-        var guided = false
-        val developed = timed("finishMs") { finish(display, noise) }
+        // D45 A: with the phone's photo of the moment the tones are its (a curve fitted to it); our own tone mapping only without one
         val photo = guide?.let { timed("guideWaitMs") { it() } }
-        val finished = if (photo == null) developed else timed("guideMs") {
-            if (keepUnguided) unguided = toBytes(developed)
-            // The mapping is an extra: when it fails (its fit throws, the GL reports an error of its own) the picture stays our own development;
-            // an error from before it stays the development's
-            val earlier = gpu.error()
-            val mapped = runCatching { applyGuide(developed, photo) }.onFailure { stats["guideFailed"] = 1.0 }.getOrNull()
-            val own = gpu.error()
-            if (earlier != GLES30.GL_NO_ERROR) gpu.restoreError(earlier)
-            if (mapped != null && own != GLES30.GL_NO_ERROR) {
-                stats["guideGlError"] = own.toDouble()
-                mapped.close()
-                developed
-            } else {
-                mapped?.also {
-                    guided = true
-                    developed.close()
-                } ?: developed
+        val phone = photo?.let { p -> timed("placeMs") { runCatching { placePhone(rgb, short, p) }.onFailure { stats["guideFailed"] = 1.0 }.getOrNull() } }
+        var unguided: ByteBuffer? = null
+        if (phone != null && keepUnguided) {
+            // The diagnostics' comparison: our own development as well
+            unguided = timed("ownMs") {
+                val own = fuse(rgb, short, ratio).use { curve(it, blackPercentile) }
+                val (display, noise) = own.use { tone(rgb, short, it) }
+                finish(display, noise).use { toBytes(it) }
             }
         }
+        // The phone's curve can be done without too: when it fails, our own tone mapping and nothing else of the phone's
+        val phoneTones = phone?.let { p -> timed("curveMs") { extra { phoneCurve(rgb, short, p.curve) } } }
+        val tonedBy = phone?.takeIf { phoneTones != null }
+        val curve = phoneTones ?: run {
+            val fused = timed("fusionMs") { fuse(rgb, short, ratio) }
+            timed("curveMs") { fused.use { curve(it, blackPercentile) } }
+        }
+        val (display, noise) = timed("toneMs") { rgb.use { curve.use { c -> tone(it, short, c) } } }
+        val developed = timed("finishMs") { finish(display, noise) }
+        val finished = if (tonedBy == null) developed else timed("guideMs") { phoneLook(developed, tonedBy) }
         val (bytes, gainMap) = timed("outputMs") {
             finished.use { f ->
                 val out = gpu.texture(cw, ch, GLES30.GL_RGBA8)
@@ -430,7 +411,7 @@ private class Pass(
         stats["glError"] = gpu.error().toDouble()
         stats["gpuPeakMB"] = peakBytes / 1e6
         return Developed(cw, ch, bytes, gainMap, stats, times, report, profile).also {
-            it.guided = guided
+            it.guided = tonedBy != null
             it.unguided = unguided
         }
     }
@@ -445,22 +426,110 @@ private class Pass(
     }
 
     /**
-     * D39 A: the phone's own photo gives our finished picture its colors and light ([Guided] fits on the small copies, [Shaders.GUIDE_APPLY] at full
-     * size); null when the photo can't be matched to ours (the picture stays our own development).
+     * The tone mapped picture and each pixel's relative noise ([Shaders.TONE_OUT]): [rgb] at the highlights' gain [short], its luminance to [curve]'s
+     * value. [rgb] stays open.
      */
-    private fun applyGuide(finished: Texture, guide: GuideImage): Texture? {
+    private fun tone(rgb: Texture, short: Double, curve: Texture): Pair<Texture, Texture> {
+        val w = rgb.width
+        val h = rgb.height
+        val d = gpu.texture(w, h, GLES30.GL_RGBA16F)
+        val n = gpu.texture(w, h, GLES30.GL_R32F)
+        averagedFrames().use { a ->
+            gpu.run(Shaders.TONE_OUT, w, h, samplers = listOf(rgb, curve, a), images = listOf(d, n)) {
+                float("gain", short.toFloat())
+                float("noiseS", meta.noiseS.toFloat())
+                float("noiseO", meta.noiseO.toFloat())
+                float("frames", frames.toFloat())
+                int("perTile", if (a.width > 1 || a.height > 1) 1 else 0)
+                ints("tiles", a.width, a.height)
+                ints("size", w, h)
+            }
+        }
+        return d to n
+    }
+
+    /** The phone's photo placed on ours ([placement]), sampled on the small copy's grid ([small]), and the tone curve fitted to it. */
+    private class Phone(val placement: Guided.Placement, val small: Guided.Sampled, val curve: Guided.Curve)
+
+    /**
+     * D45 A: where the phone's photo lies on our picture (found on a provisional rendering of our linear small copy) and the tone curve from our linear
+     * luminance at the highlights' gain [short] to the photo's; null when the photo can't be matched to ours.
+     */
+    private fun placePhone(rgb: Texture, short: Double, photo: GuideImage): Phone? {
+        mark("place: registration")
+        val small = downMean(rgb, 8, luminance = false)
+        val sw = small.width
+        val sh = small.height
+        val linear = small.use { gpu.read(it, 3) }.also { v -> for (i in v.indices) v[i] *= short.toFloat() }
+        val placement = Guided.place(Guided.provisional(linear), sw, sh, rgb.width, rgb.height, photo) ?: return null
+        stats["guideScale"] = placement.scale
+        stats["guideScore"] = placement.score
+        mark("place: curve")
+        val sampled = placement.sample(sw, sh)
+        val curve = Guided.fitCurve(linear, sampled) ?: return null
+        stats["toneKnots"] = curve.x.size.toDouble()
+        return Phone(placement, sampled, curve)
+    }
+
+    /** Our linear picture at the highlights' gain through the phone's tone curve ([Shaders.PHONE_CURVE]), as our own curve's value. */
+    private fun phoneCurve(rgb: Texture, short: Double, curve: Guided.Curve): Texture {
+        val out = gpu.texture(rgb.width, rgb.height, GLES30.GL_R32F)
+        gpu.run(Shaders.PHONE_CURVE, rgb.width, rgb.height, samplers = listOf(rgb), images = listOf(out)) {
+            float("gain", short.toFloat())
+            floats("knotX", curve.x.copyOf(Guided.CURVE_BINS))
+            floats("knotY", curve.y.copyOf(Guided.CURVE_BINS))
+            int("knots", curve.x.size)
+            float("lowSlope", curve.lowSlope)
+            float("highSlope", curve.highSlope)
+            float("floorLevel", Guided.FLOOR)
+            ints("size", rgb.width, rgb.height)
+        }
+        return out
+    }
+
+    /**
+     * D45 A, after our denoising and sharpening: the phone's colors and leftover light, then its detail per octave. Each is an extra: when it fails the
+     * picture stays as it was before it (the phone's tones with our own colors, or without the phone's detail). Takes [finished] over.
+     */
+    private fun phoneLook(finished: Texture, phone: Phone): Texture {
+        val colored = extra { colors(finished, phone) } ?: return finished
+        finished.close()
+        val detailed = extra { detail(colored, phone) } ?: return colored
+        colored.close()
+        return detailed
+    }
+
+    /**
+     * A step that can be done without: null when it throws (what it made is closed) or the GL reports an error of its own (an error from before it stays
+     * the development's).
+     */
+    private fun extra(step: () -> Texture): Texture? {
+        val earlier = gpu.error()
+        val before = gpu.open()
+        val made = runCatching(step).onFailure {
+            stats["guideFailed"] = 1.0
+            (gpu.open() - before).forEach { it.close() }
+        }.getOrNull()
+        val own = gpu.error()
+        if (earlier != GLES30.GL_NO_ERROR) gpu.restoreError(earlier)
+        if (made != null && own != GLES30.GL_NO_ERROR) {
+            stats["guideGlError"] = own.toDouble()
+            made.close()
+            return null
+        }
+        return made
+    }
+
+    /** The phone's colors and leftover light: [Guided.fitColor] on the small copies, [Shaders.PHONE_APPLY] at full size. */
+    private fun colors(finished: Texture, phone: Phone): Texture {
         val w = finished.width
         val h = finished.height
-        mark("guide: small copy")
+        mark("guide: color fit")
         val small = downMean(finished, 8, luminance = false)
         val sw = small.width
         val sh = small.height
-        val values = small.use { gpu.read(it, 3) }
-        mark("guide: fit")
-        val fit = Guided.fit(values, sw, sh, w, h, guide) ?: return null
-        stats["guideScale"] = fit.scale
-        stats["guideScore"] = fit.score
-        mark("guide: apply")
+        val fit = Guided.fitColor(small.use { gpu.read(it, 3) }, phone.small, sw, sh)
+        mark("guide: colors")
         val lutTexture = gpu.texture(Guided.LUT * Guided.LUT, Guided.LUT, GLES30.GL_RGBA32F).also { t ->
             val data = ByteBuffer.allocateDirect(fit.lut.size / 3 * 16).order(ByteOrder.nativeOrder()).asFloatBuffer()
             for (i in 0 until fit.lut.size / 3) data.put(fit.lut[i * 3]).put(fit.lut[i * 3 + 1]).put(fit.lut[i * 3 + 2]).put(0f)
@@ -471,39 +540,80 @@ private class Pass(
             for (i in 0 until fit.light.size / 2) data.put(fit.light[i * 2]).put(fit.light[i * 2 + 1]).put(0f).put(0f)
             gpu.upload(t, GLES30.GL_RGBA, GLES30.GL_FLOAT, data)
         }
-        val sureTexture = gpu.texture(fit.width, fit.height, GLES30.GL_R32F).also { t ->
-            gpu.upload(t, GLES30.GL_RED, GLES30.GL_FLOAT, ByteBuffer.allocateDirect(fit.sure.size * 4).order(ByteOrder.nativeOrder()).asFloatBuffer().put(fit.sure))
+        val fadeTexture = gpu.texture(fit.width, fit.height, GLES30.GL_R32F).also { t ->
+            gpu.upload(t, GLES30.GL_RED, GLES30.GL_FLOAT, ByteBuffer.allocateDirect(fit.fade.size * 4).order(ByteOrder.nativeOrder()).asFloatBuffer().put(fit.fade))
         }
-        // Our picture's base and detail: the guided filter of its lightness (radius 6, eps 1e-3)
-        val moments = gpu.texture(w, h, GLES30.GL_RGBA32F)
-        gpu.run(Shaders.GUIDE_MOMENTS, w, h, samplers = listOf(finished), images = listOf(moments)) { ints("size", w, h) }
-        val means = moments.use { box(it, Guided.DETAIL_RADIUS, GLES30.GL_RGBA32F) }
-        val coefficients = gpu.texture(w, h, GLES30.GL_RGBA16F)
-        means.use {
-            gpu.run(Shaders.GUIDED_SELF, w, h, samplers = listOf(it), images = listOf(coefficients)) {
-                float("eps", Guided.DETAIL_EPS)
-                ints("size", w, h)
-            }
-        }
-        val boxed = coefficients.use { box(it, Guided.DETAIL_RADIUS, GLES30.GL_RGBA16F) }
         // Full floats as the finishing's last step: half floats moved bright values by an 8-bit level against the prototype
-        val out = gpu.texture(w, h, GLES30.GL_RGBA32F)
-        boxed.use { b ->
-            lutTexture.use { l ->
-                lightTexture.use { g ->
-                    sureTexture.use { s ->
-                        gpu.run(Shaders.GUIDE_APPLY, w, h, samplers = listOf(finished, b, l, g, s), images = listOf(out)) {
-                            ints("size", w, h)
-                            ints("sureSize", fit.width, fit.height)
-                            ints("grid", fit.gy, fit.gx, Guided.BINS)
-                            int("lutSize", Guided.LUT)
-                            vec4s("safe", FloatArray(12) { i -> fit.safe[(i % 4) * 3 + i / 4].toFloat() })
-                        }
+        val colored = gpu.texture(w, h, GLES30.GL_RGBA32F)
+        lutTexture.use { l ->
+            lightTexture.use { g ->
+                fadeTexture.use { f ->
+                    gpu.run(Shaders.PHONE_APPLY, w, h, samplers = listOf(finished, l, g, f), images = listOf(colored)) {
+                        ints("size", w, h)
+                        ints("fadeSize", fit.width, fit.height)
+                        ints("grid", fit.gy, fit.gx, Guided.BINS)
+                        int("lutSize", Guided.LUT)
+                        float("stops", Guided.STOPS)
                     }
                 }
             }
         }
-        return out
+        return colored
+    }
+
+    /**
+     * The phone's detail on our picture: the tables fitted on quarter-size copies ([Guided.fitDetail]); our lightness (L*) as a Laplacian pyramid of
+     * [Guided.LEVELS] octaves, each times its gain by the place's lightness and the octave's local amplitude, collapsed; the color follows the
+     * luminance's change.
+     */
+    private fun detail(display: Texture, phone: Phone): Texture {
+        val w = display.width
+        val h = display.height
+        mark("guide: detail fit")
+        val quarter = downMean(display, 4, luminance = false)
+        val qw = quarter.width
+        val qh = quarter.height
+        val tables = Guided.fitDetail(quarter.use { gpu.read(it, 3) }, phone.placement.sample(qw, qh), qw, qh)
+        mark("guide: detail")
+        val cells = Guided.L_CENTERS.size * Guided.A_CENTERS.size
+        val levels = ArrayList<Texture>()
+        var collapsed: Texture? = null
+        try {
+            levels += gpu.texture(w, h, GLES30.GL_R32F).also { gpu.run(Shaders.DETAIL_LIGHTNESS, w, h, samplers = listOf(display), images = listOf(it)) { ints("size", w, h) } }
+            for (l in 1..Guided.LEVELS) levels += pyrDown(levels[l - 1], GLES30.GL_R32F)
+            val base = levels[Guided.LEVELS - 1]
+            for (j in Guided.LEVELS - 1 downTo 0) {
+                val level = levels[j]
+                val coarser = levels[j + 1]
+                val square = gpu.texture(level.width, level.height, GLES30.GL_R32F)
+                gpu.run(Shaders.DETAIL_SQUARE, level.width, level.height, samplers = listOf(level, coarser), images = listOf(square)) {
+                    ints("size", level.width, level.height)
+                    ints("coarserSize", coarser.width, coarser.height)
+                }
+                val squared = square.use { gauss(it, Guided.AMPLITUDE_SIGMA) }
+                val next = gpu.texture(level.width, level.height, GLES30.GL_R32F)
+                squared.use { s ->
+                    gpu.run(Shaders.DETAIL_COLLAPSE, level.width, level.height, samplers = listOf(level, coarser, collapsed ?: coarser, s, base), images = listOf(next)) {
+                        ints("size", level.width, level.height)
+                        ints("coarserSize", coarser.width, coarser.height)
+                        ints("baseSize", base.width, base.height)
+                        floats("table", tables.copyOfRange(j * cells, (j + 1) * cells))
+                        floats("lightAt", Guided.L_CENTERS)
+                        floats("amplitudeAt", Guided.A_CENTERS)
+                    }
+                }
+                collapsed?.close()
+                collapsed = next
+            }
+            levels.forEach { it.close() }
+            levels.clear()
+            val out = gpu.texture(w, h, GLES30.GL_RGBA32F)
+            gpu.run(Shaders.DETAIL_FINISH, w, h, samplers = listOf(display, collapsed!!), images = listOf(out)) { ints("size", w, h) }
+            return out
+        } finally {
+            levels.forEach { it.close() }
+            collapsed?.close()
+        }
     }
 
     /**
@@ -773,9 +883,9 @@ private class Pass(
         }
     }
 
-    private fun pyrDown(src: Texture): Texture {
-        val out = gpu.texture((src.width + 1) / 2, (src.height + 1) / 2, GLES30.GL_RGBA16F)
-        gpu.run(Shaders.PYR_DOWN, out.width, out.height, samplers = listOf(src), images = listOf(out)) {
+    private fun pyrDown(src: Texture, format: Int = GLES30.GL_RGBA16F): Texture {
+        val out = gpu.texture((src.width + 1) / 2, (src.height + 1) / 2, format)
+        gpu.run(Shaders.pyrDown(imageFormat(format)), out.width, out.height, samplers = listOf(src), images = listOf(out)) {
             ints("srcSize", src.width, src.height)
             ints("outSize", out.width, out.height)
         }

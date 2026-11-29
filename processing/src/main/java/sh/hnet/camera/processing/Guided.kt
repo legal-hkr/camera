@@ -4,29 +4,48 @@ import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.exp
 import kotlin.math.floor
+import kotlin.math.ln
+import kotlin.math.log2
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.pow
 import kotlin.math.sin
 import kotlin.math.sqrt
 
 /**
- * The phone's own photo of the same moment (D39 A, 28 Nov 2026: its colors and light are the owner's reference, the merged series gives the detail):
- * sRGB 0..1, row by row, [width] × [height] (a quarter of the photo's size is enough), lying as the sensor does (the camera told no turn). [zoom]: how
- * much narrower than the developed picture the photo is expected to be (the zoom over the raw frames' lens; the phone's own photo is a little narrower
- * still – 14.6 % at 1× on the Pixel – which the search finds).
+ * The phone's own photo of the same moment (D39 A, 28 Nov 2026, and D45 A: its tones and colors are the owner's reference, the merged series gives
+ * the detail): sRGB 0..1, row by row, [width] × [height] (half the photo's size: the detail's fit needs its finer octaves), lying as the sensor does (the
+ * camera told no turn). [zoom]: how much narrower than the developed picture the photo is expected to be (the zoom over the raw frames' lens; the phone's
+ * own photo is a little narrower still – 14.6 % at 1× on the Pixel – which the search finds).
  */
-class GuideImage(val width: Int, val height: Int, val rgb: FloatArray, val zoom: Double = 1.0, val subsample: Int = 4) {
+class GuideImage(val width: Int, val height: Int, val rgb: ByteArray, val zoom: Double = 1.0, val subsample: Int = 2) {
+    /** A channel's value (0..1) at a pixel. */
+    fun at(x: Int, y: Int, c: Int): Float = (rgb[(y * width + x) * 3 + c].toInt() and 0xff) / 255f
+
+    /** The photo [factor] times smaller (each pixel the mean of its block, as OpenCV's area resize). */
+    internal fun reduced(factor: Int): GuideImage {
+        val w = width / factor
+        val h = height / factor
+        val out = ByteArray(w * h * 3)
+        for (y in 0 until h) for (x in 0 until w) for (c in 0 until 3) {
+            var sum = 0
+            for (b in 0 until factor) for (a in 0 until factor) sum += rgb[((y * factor + b) * width + x * factor + a) * 3 + c].toInt() and 0xff
+            out[(y * w + x) * 3 + c] = ((sum + factor * factor / 2) / (factor * factor)).toByte()
+        }
+        return GuideImage(w, h, out, zoom, subsample * factor)
+    }
+
     companion object {
         /**
          * From a decoded picture's RGBA bytes (8 bits a channel, row by row, as `Bitmap.copyPixelsToBuffer` gives an ARGB_8888 bitmap: its values as
-         * stored, in the picture's own color space), [subsample] the decoder's reduction.
+         * stored, in the picture's own color space), [subsample] the decoder's reduction. Kept as bytes: at half the photo's size floats took 38 MB.
          */
-        fun fromRgba(bytes: ByteArray, width: Int, height: Int, zoom: Double = 1.0, subsample: Int = 4): GuideImage {
-            val rgb = FloatArray(width * height * 3)
+        fun fromRgba(bytes: ByteArray, width: Int, height: Int, zoom: Double = 1.0, subsample: Int = 2): GuideImage {
+            val rgb = ByteArray(width * height * 3)
             for (i in 0 until width * height) {
-                rgb[i * 3] = (bytes[i * 4].toInt() and 0xff) / 255f
-                rgb[i * 3 + 1] = (bytes[i * 4 + 1].toInt() and 0xff) / 255f
-                rgb[i * 3 + 2] = (bytes[i * 4 + 2].toInt() and 0xff) / 255f
+                rgb[i * 3] = bytes[i * 4]
+                rgb[i * 3 + 1] = bytes[i * 4 + 1]
+                rgb[i * 3 + 2] = bytes[i * 4 + 2]
             }
             return GuideImage(width, height, rgb, zoom, subsample)
         }
@@ -34,57 +53,332 @@ class GuideImage(val width: Int, val height: Int, val rgb: FloatArray, val zoom:
 }
 
 /**
- * The computer prototype's `guided.py` (two stages) on the small copies: our developed picture (an eighth of its size) and the phone's photo moved
- * onto it give a global color table (each color its own mapping, so a red book stays red), a bilateral grid of the lightness (place × brightness:
- * the phone's local light), the places where both show the same thing (elsewhere – a person who moved, the border outside the phone's narrower frame –
- * one affine transform of the whole picture) – everything [Shaders.GUIDE_APPLY] needs at full size.
+ * The phone's photo as the reference of the tones, the colors and the detail (D45 A, 29 Nov 2026; the computer prototype's `curve.py`). Across the
+ * owner's scenes the phone's photo is, within 1–3 L*, one global curve of our scene-linear luminance, while a local mapping (D39's light grid) kept our
+ * own dark places exactly where the two differed most. So, on small copies:
+ * - [place]: where the photo lies on our picture (a scale and a shift);
+ * - [fitCurve]: the tone curve from our linear luminance to the photo's, which replaces our own tone mapping;
+ * - [fitColor]: a global color table, and the light left over after the curve as a coarse grid by place and brightness – at most half a stop, faded
+ *   toward the photo's frame's edge;
+ * - [fitDetail]: per octave of the lightness, the photo's local contrast over ours, as a table over the lightness and the octave's amplitude.
  */
 internal object Guided {
     const val LUT = 17
-    /** The light grid's cells along the longer side (D43 A: 48, about 80 px of the full picture, so a lamp's shadows take the phone's lightness too). */
-    const val CELLS = 48
+
+    /** The leftover light's grid: cells along the longer side, brightness bins, the largest change in stops. */
+    const val CELLS = 32
     const val BINS = 8
-    const val DETAIL_RADIUS = 6
-    const val DETAIL_EPS = 1e-3f
+    const val STOPS = 0.5f
+
+    /** The leftover light's weight: the photo's frame shrunk by this many small pixels, blurred by this σ (no edge of the frame shows). */
+    private const val FADE_ERODE = 5
+    private const val FADE_SIGMA = 7.5
+
+    /** The tone curve's quantile bins and the luminance's floor (log2 −16). */
+    const val CURVE_BINS = 64
+    const val FLOOR = 1f / 65536
+
+    /** The octaves of the detail (a Laplacian pyramid's levels); the tables are fitted on quarter-size copies, whose octaves are the full picture's from the third. */
+    const val LEVELS = 5
+    private const val FIT_SHIFT = 2
+
+    /** The detail table's lightness (L*) and amplitude (L* units) bins: their edges for the fit, their centers for the lookup. */
+    private val L_EDGES = floatArrayOf(0f, 20f, 35f, 50f, 65f, 80f, 101f)
+    private val A_EDGES = floatArrayOf(0f, 0.5f, 1.5f, 4f, 1e9f)
+    val L_CENTERS = floatArrayOf(10f, 27.5f, 42.5f, 57.5f, 72.5f, 90.5f)
+    val A_CENTERS = floatArrayOf(0.25f, 1f, 2.75f, 6f)
+    private const val GAIN_MIN = 0.8f
+    private const val GAIN_MAX = 1.8f
+
+    /** The octave's local amplitude: its square blurred by this σ (in the level's own pixels). */
+    const val AMPLITUDE_SIGMA = 2.0
+
+    /** The ratios' histogram (log2, ±[HIST_RANGE]) the medians come from. */
+    private const val HIST = 256
+    private const val HIST_RANGE = 3.0
+
     private val LUMA = doubleArrayOf(0.2126, 0.7152, 0.0722)
 
-    /**
-     * [lut] LUT³ × 3 (r outermost), [light] (gain, offset) per (row cell, column cell, brightness bin) – [gy] × [gx] × [BINS], [sure] [width] × [height]
-     * (the small copy's size) 0..1, [safe] the whole picture's affine transform (4 rows of 3: r, g, b, 1 → r, g, b).
-     */
-    class Fit(val lut: FloatArray, val light: FloatArray, val gy: Int, val gx: Int, val sure: FloatArray, val width: Int, val height: Int, val safe: DoubleArray, val scale: Double, val score: Double)
+    /** Where the photo lies on our picture ([fullWidth] × [fullHeight]), as [place] found it. */
+    class Placement internal constructor(
+        private val guide: GuideImage, private val fullWidth: Int, private val fullHeight: Int, val scale: Double, private val tx: Double, private val ty: Double, val score: Double,
+    ) {
+        /**
+         * The photo on a [w] × [h] grid over our picture: RGB (sRGB 0..1), each cell the mean over its whole area (k × k bilinear samples, k its size in
+         * the photo's pixels rounded up – as OpenCV's area resize of the prototype's moved photo: one sample at the center blurred the photo's finest
+         * detail and left the detail's tables 0.14–0.2 low), and whether the whole cell lies inside the photo (the prototype's moved frame, over 0.99).
+         */
+        fun sample(w: Int, h: Int): Sampled {
+            val rgb = FloatArray(w * h * 3)
+            val inside = BooleanArray(w * h)
+            val f = guide.subsample.toDouble()
+            val stepX = scale * fullWidth / w / f
+            val stepY = scale * fullHeight / h / f
+            val kx = kotlin.math.ceil(stepX).toInt().coerceAtLeast(1)
+            val ky = kotlin.math.ceil(stepY).toInt().coerceAtLeast(1)
+            val sum = FloatArray(3)
+            for (v in 0 until h) {
+                // Registration.toGuide, inline (no pair per cell: a quarter-size grid has 780 000 cells)
+                val gy = ((v + 0.5) * fullHeight / h - fullHeight / 2.0) * scale / f + (guide.height / 2.0 + ty / f) - 0.5
+                if (gy - stepY / 2 < -0.5 || gy + stepY / 2 > guide.height - 0.5) continue
+                for (u in 0 until w) {
+                    val gx = ((u + 0.5) * fullWidth / w - fullWidth / 2.0) * scale / f + (guide.width / 2.0 + tx / f) - 0.5
+                    if (gx - stepX / 2 < -0.5 || gx + stepX / 2 > guide.width - 0.5) continue
+                    val i = v * w + u
+                    inside[i] = true
+                    sum.fill(0f)
+                    for (b in 0 until ky) for (a in 0 until kx) Registration.bilinear(guide, gx + ((a + 0.5) / kx - 0.5) * stepX, gy + ((b + 0.5) / ky - 0.5) * stepY, sum)
+                    for (c in 0 until 3) rgb[i * 3 + c] = sum[c] / (kx * ky)
+                }
+            }
+            return Sampled(w, h, rgb, inside)
+        }
+    }
 
-    /** [ours] the developed picture's small copy (RGB, [w] × [h]) – null when the phone's photo can't be matched to it. */
-    fun fit(ours: FloatArray, w: Int, h: Int, fullWidth: Int, fullHeight: Int, guide: GuideImage): Fit? {
-        val placed = Registration.place(ours, w, h, fullWidth, fullHeight, guide) ?: return null
-        val phone = placed.rgb
-        // Inside the phone's frame (shrunk by 2 small pixels, as the prototype's 5 × 5 erosion) and showing the same thing
-        val inside = erode(placed.inside, w, h, 2)
+    class Sampled(val width: Int, val height: Int, val rgb: FloatArray, val inside: BooleanArray)
+
+    /** The tone curve's knots (log2 of our linear luminance → log2 of the photo's) and its slopes beyond them. */
+    class Curve(val x: FloatArray, val y: FloatArray, val lowSlope: Float, val highSlope: Float)
+
+    /**
+     * [lut] LUT³ × 3 (r outermost); [light] (gain, offset) of the lightness per (row cell, column cell, brightness bin) – [gy] × [gx] × [BINS]; [fade]
+     * the light's weight, [width] × [height] (the small copy's size) 0..1.
+     */
+    class Fit(val lut: FloatArray, val light: FloatArray, val gy: Int, val gx: Int, val fade: FloatArray, val width: Int, val height: Int)
+
+    /**
+     * Where the photo lies on [ours] (a small copy, RGB [w] × [h], of a picture [fullWidth] × [fullHeight] – only its structure matters, not its tones);
+     * null when the photo can't be matched to it.
+     */
+    fun place(ours: FloatArray, w: Int, h: Int, fullWidth: Int, fullHeight: Int, guide: GuideImage): Placement? = Registration.place(ours, w, h, fullWidth, fullHeight, guide)
+
+    /**
+     * Our linear small copy (RGB at the highlights' gain) shown for the registration: sRGB-encoded after a lift that brings its log-average to a mid-gray,
+     * so the structure is where the photo's is (the photo's tones lift the darker parts a lot).
+     */
+    fun provisional(linear: FloatArray): FloatArray {
+        val n = linear.size / 3
+        var logs = 0.0
+        for (i in 0 until n) logs += ln(max(luma(linear, i), FLOOR.toDouble()))
+        val gain = 0.18 / exp(logs / max(n, 1))
+        return FloatArray(linear.size) { srgb(linear[it] * gain).toFloat() }
+    }
+
+    /**
+     * The prototype's `curve.fit`: our linear small copy's luminance (RGB at the highlights' gain) in 64 quantile bins over the places inside the photo
+     * [sampled] on the same grid (log2), in each the median of ours and of the photo's linear luminance, lightly smoothed over neighboring bins and made
+     * non-decreasing. Null with too few places or bins.
+     */
+    fun fitCurve(linear: FloatArray, sampled: Sampled): Curve? {
+        val photo = sampled.rgb
+        // Inside the photo's frame (shrunk by 2 small pixels, as the prototype's 5 × 5 erosion)
+        val inside = erode(sampled.inside, sampled.width, sampled.height, 2)
+        val valid = FloatArray(inside.size) { if (inside[it]) 1f else 0f }
+        val n = valid.size
+        val lo = FloatArray(n)
+        val lp = FloatArray(n)
+        var count = 0
+        for (i in 0 until n) {
+            if (valid[i] <= 0.5f) continue
+            lo[count] = log2(max(luma(linear, i), FLOOR.toDouble())).toFloat()
+            val p = LUMA[0] * linearFromSrgb(photo[i * 3]) + LUMA[1] * linearFromSrgb(photo[i * 3 + 1]) + LUMA[2] * linearFromSrgb(photo[i * 3 + 2])
+            lp[count] = log2(max(p, FLOOR.toDouble())).toFloat()
+            count++
+        }
+        if (count < CURVE_BINS * 20) return null
+        // Ours sorted, the photo's values following: each bin a run of the sorted values
+        val order = (0 until count).sortedBy { lo[it] }
+        val sortedO = FloatArray(count) { lo[order[it]] }
+        val sortedP = FloatArray(count) { lp[order[it]] }
+        val edges = DoubleArray(CURVE_BINS + 1) { percentileSorted(sortedO, it * 100.0 / CURVE_BINS) }
+        val xs = ArrayList<Double>()
+        val ys = ArrayList<Double>()
+        for (k in 0 until CURVE_BINS) {
+            // Both edges included, as the prototype's (lo >= e[k]) & (lo <= e[k + 1])
+            val from = lowerBound(sortedO, edges[k])
+            val to = upperBound(sortedO, edges[k + 1])
+            if (to - from < 20) continue
+            xs += median(sortedO, from, to)
+            ys += median(sortedP.copyOfRange(from, to).also { it.sort() }, 0, to - from)
+        }
+        if (xs.size < 8) return null
+        val m = xs.size
+        // NumPy's convolve of the edge-padded values with [1, 2, 3, 2, 1] / 9, then the running maximum
+        val padded = DoubleArray(m + 4) { ys[(it - 2).coerceIn(0, m - 1)] }
+        val smoothed = DoubleArray(m) { i -> (padded[i] + 2 * padded[i + 1] + 3 * padded[i + 2] + 2 * padded[i + 3] + padded[i + 4]) / 9 }
+        for (i in 1 until m) smoothed[i] = max(smoothed[i], smoothed[i - 1])
+        val x = FloatArray(m) { xs[it].toFloat() }
+        val y = FloatArray(m) { smoothed[it].toFloat() }
+        // Beyond the knots the end slopes go on: the darkest bins' slope below, the brightest's (not falling) above
+        val low = (y[min(3, m - 1)] - y[0]) / max(x[min(3, m - 1)] - x[0], 1e-3f)
+        val high = max((y[m - 1] - y[m - 4]) / max(x[m - 1] - x[m - 4], 1e-3f), 0f)
+        return Curve(x, y, low, high)
+    }
+
+    /**
+     * The color table and the leftover light, from our finished picture's small copy [ours] (RGB [w] × [h]) and the photo [photo] sampled on the same grid.
+     */
+    fun fitColor(ours: FloatArray, photo: Sampled, w: Int, h: Int): Fit {
+        val phone = photo.rgb
+        // Inside the photo's frame (shrunk by 2 small pixels, as the prototype's 5 × 5 erosion)
+        val inside = erode(photo.inside, w, h, 2)
         val valid = FloatArray(w * h) { if (inside[it]) 1f else 0f }
-        val agree = agreement(ours, phone, valid, w, h)
-        for (i in valid.indices) valid[i] *= agree[i]
-        val safe = globalAffine(ours, phone, valid, 0.3f)
-        val lut = fitLut(ours, phone, valid, safe)
+        // The colors where both show the same thing at a like lightness (a person who moved doesn't)
+        val agree = agreement(ours, phone, valid, w, h, lightness = true)
+        val lut = fitLut(ours, phone, FloatArray(w * h) { valid[it] * agree[it] })
         val colored = applyLut(ours, lut)
-        val (light, gy, gx) = fitLight(colored, phone, valid, w, h)
-        val blurred = Stats.blur(valid, w, h, 3.0)
-        val sure = FloatArray(w * h) { ((blurred[it] - 0.2f) / 0.5f).coerceIn(0f, 1f) }
-        return Fit(lut, light, gy, gx, sure, w, h, safe, placed.scale, placed.score)
+        // The light where the structure is the same, whatever the lightness: D39's lightness term kept our own dark places where the two differed most
+        val same = agreement(colored, phone, valid, w, h, lightness = false)
+        val (light, gy, gx) = fitLight(colored, phone, FloatArray(w * h) { valid[it] * same[it] }, w, h)
+        // Outside the picture counts as inside (OpenCV's erosion's border): a frame reaching our edge fades only where it ends
+        val shrunk = erode(photo.inside, w, h, FADE_ERODE)
+        val fade = Stats.blur(FloatArray(w * h) { if (shrunk[it]) 1f else 0f }, w, h, FADE_SIGMA)
+        return Fit(lut, light, gy, gx, fade, w, h)
+    }
+
+    /**
+     * The detail's tables ([LEVELS] × [L_CENTERS] × [A_CENTERS], row by row): for each octave of the lightness the photo's local amplitude over ours (the
+     * median of their log ratio), by the place's lightness and our amplitude, 0.8–1.8; fitted on quarter-size copies – [ours] our picture after the
+     * colors and the light (RGB [w] × [h]), [photo] sampled on the same grid – the two finest octaves taking the finest fitted one's.
+     */
+    fun fitDetail(ours: FloatArray, photo: Sampled, w: Int, h: Int): FloatArray {
+        val levels = LEVELS - FIT_SHIFT
+        val valid = erode(photo.inside, w, h, 4)
+        val (go, bo) = Pyramid.build(lightness(ours), w, h, levels)
+        val (gp, bp) = Pyramid.build(lightness(photo.rgb), w, h, levels)
+        val rows = L_CENTERS.size
+        val columns = A_CENTERS.size
+        val fitted = ArrayList<FloatArray>()
+        for (j in 0 until levels) {
+            val lw = go[j].width
+            val lh = go[j].height
+            val vj = nearest(valid, w, h, lw, lh)
+            val ro = amplitude(bo[j])
+            val rp = amplitude(bp[j])
+            val base = Pyramid.resizeLinear(go[levels - 1], lw, lh)
+            val hist = IntArray(rows * columns * HIST)
+            var total = 0
+            for (i in 0 until lw * lh) {
+                if (!vj[i]) continue
+                total++
+                val li = bin(L_EDGES, base[i])
+                val ai = bin(A_EDGES, ro[i])
+                val r = log2(rp[i].toDouble() / ro[i])
+                val hb = ((r + HIST_RANGE) / (2 * HIST_RANGE) * HIST).toInt().coerceIn(0, HIST - 1)
+                hist[(li * columns + ai) * HIST + hb]++
+            }
+            val need = max(50, (total * 0.002).toInt())
+            val table = FloatArray(rows * columns) { 1f }
+            val counts = IntArray(rows * columns) { cell -> (0 until HIST).sumOf { hist[cell * HIST + it] } }
+            for (cell in 0 until rows * columns) {
+                if (counts[cell] < need) continue
+                // The first bin where the running count reaches half (NumPy's searchsorted on the cumulative sum)
+                var run = 0
+                var at = 0
+                while (at < HIST - 1) {
+                    run += hist[cell * HIST + at]
+                    if (run >= counts[cell] / 2.0) break
+                    at++
+                }
+                table[cell] = 2.0.pow((at + 0.5) / HIST * 2 * HIST_RANGE - HIST_RANGE).toFloat()
+            }
+            // An empty cell takes the nearest filled one of its lightness (the lower on a tie), else stays 1
+            for (row in 0 until rows) {
+                val filled = (0 until columns).filter { counts[row * columns + it] >= need }
+                for (c in 0 until columns) {
+                    if (counts[row * columns + c] >= need || filled.isEmpty()) continue
+                    table[row * columns + c] = table[row * columns + filled.minBy { abs(it - c) }]
+                }
+            }
+            fitted += FloatArray(table.size) { table[it].coerceIn(GAIN_MIN, GAIN_MAX) }
+        }
+        val all = List(FIT_SHIFT) { fitted[0] } + fitted
+        return FloatArray(LEVELS * rows * columns) { all[it / (rows * columns)][it % (rows * columns)] }
     }
 
     private fun luma(rgb: FloatArray, i: Int) = LUMA[0] * rgb[i * 3] + LUMA[1] * rgb[i * 3 + 1] + LUMA[2] * rgb[i * 3 + 2]
 
-    /** A mask shrunk by [r] pixels (a (2r+1)² minimum; outside the picture counts as inside, as OpenCV's erosion's border). */
-    private fun erode(mask: BooleanArray, w: Int, h: Int, r: Int): BooleanArray = BooleanArray(w * h) { i ->
-        val y = i / w
-        val x = i % w
-        var ok = true
-        for (dy in -r..r) for (dx in -r..r) {
-            val yy = y + dy
-            val xx = x + dx
-            if (yy in 0 until h && xx in 0 until w && !mask[yy * w + xx]) ok = false
+    private fun srgb(x: Double): Double {
+        val c = x.coerceIn(0.0, 1.0)
+        return if (c <= 0.0031308) 12.92 * c else 1.055 * c.pow(1 / 2.4) - 0.055
+    }
+
+    private fun linearFromSrgb(e: Float): Double = if (e <= 0.04045f) e / 12.92 else ((e + 0.055) / 1.055).pow(2.4)
+
+    /** CIELAB L* (0–100) of display sRGB pixels, from their linear luminance. */
+    private fun lightness(rgb: FloatArray): FloatArray = FloatArray(rgb.size / 3) { i ->
+        val y = max(LUMA[0] * linearFromSrgb(rgb[i * 3].coerceIn(0f, 1f)) + LUMA[1] * linearFromSrgb(rgb[i * 3 + 1].coerceIn(0f, 1f)) + LUMA[2] * linearFromSrgb(rgb[i * 3 + 2].coerceIn(0f, 1f)), 0.0)
+        val f = if (y > 0.008856) Math.cbrt(y) else 7.787 * y + 16.0 / 116
+        (116 * f - 16).toFloat()
+    }
+
+    /** An octave's local amplitude: the root of its square blurred (σ [AMPLITUDE_SIGMA]), plus 0.001. */
+    private fun amplitude(band: Pyramid.Level): FloatArray {
+        val squared = Stats.blur(FloatArray(band.values.size) { band.values[it] * band.values[it] }, band.width, band.height, AMPLITUDE_SIGMA)
+        return FloatArray(squared.size) { sqrt(max(squared[it], 0f)) + 1e-3f }
+    }
+
+    /** The bin of [edges] a value falls in (NumPy's searchsorted, side right, minus one; clipped to the bins). */
+    private fun bin(edges: FloatArray, v: Float): Int {
+        var i = 0
+        while (i < edges.size && edges[i] <= v) i++
+        return (i - 1).coerceIn(0, edges.size - 2)
+    }
+
+    /** A mask resized as OpenCV's nearest neighbor does (each output pixel the input's at floor(x · in / out)). */
+    private fun nearest(mask: BooleanArray, w: Int, h: Int, ow: Int, oh: Int): BooleanArray = BooleanArray(ow * oh) { i ->
+        val x = min((i % ow) * w / ow, w - 1)
+        val y = min((i / ow) * h / oh, h - 1)
+        mask[y * w + x]
+    }
+
+    private fun percentileSorted(sorted: FloatArray, q: Double): Double {
+        val at = q / 100 * (sorted.size - 1)
+        val low = at.toInt().coerceIn(0, sorted.size - 1)
+        val high = (low + 1).coerceAtMost(sorted.size - 1)
+        return sorted[low] + (sorted[high] - sorted[low]) * (at - low)
+    }
+
+    /** The first index whose value is at least [v] / above [v] (sorted values). */
+    private fun lowerBound(sorted: FloatArray, v: Double): Int {
+        var lo = 0
+        var hi = sorted.size
+        while (lo < hi) {
+            val mid = (lo + hi) ushr 1
+            if (sorted[mid] < v) lo = mid + 1 else hi = mid
         }
-        ok
+        return lo
+    }
+
+    private fun upperBound(sorted: FloatArray, v: Double): Int {
+        var lo = 0
+        var hi = sorted.size
+        while (lo < hi) {
+            val mid = (lo + hi) ushr 1
+            if (sorted[mid] <= v) lo = mid + 1 else hi = mid
+        }
+        return lo
+    }
+
+    /** NumPy's median of sorted[from until to]. */
+    private fun median(sorted: FloatArray, from: Int, to: Int): Double {
+        val n = to - from
+        return if (n % 2 == 1) sorted[from + n / 2].toDouble() else (sorted[from + n / 2 - 1].toDouble() + sorted[from + n / 2]) / 2
+    }
+
+    /** A mask shrunk by [r] pixels (a (2r+1)² minimum; outside the picture counts as inside, as OpenCV's erosion's border). */
+    private fun erode(mask: BooleanArray, w: Int, h: Int, r: Int): BooleanArray {
+        // Separable: a row's minimum, then the column's
+        val across = BooleanArray(w * h) { i ->
+            val y = i / w
+            val x = i % w
+            (max(x - r, 0)..min(x + r, w - 1)).all { mask[y * w + it] }
+        }
+        return BooleanArray(w * h) { i ->
+            val y = i / w
+            val x = i % w
+            (max(y - r, 0)..min(y + r, h - 1)).all { across[it * w + x] }
+        }
     }
 
     /** OpenCV's normalized box filter (mirrored borders, reflect 101). */
@@ -104,8 +398,11 @@ internal object Guided {
         return out
     }
 
-    /** The prototype's `agreement`: the local structure correlated, and the lightness close once the whole picture's lightness is matched. */
-    private fun agreement(ours: FloatArray, phone: FloatArray, valid: FloatArray, w: Int, h: Int): FloatArray {
+    /**
+     * The prototype's `agreement`: the local structure correlated (flat places count as agreeing), and with [lightness] the lightness close too once the
+     * whole picture's lightness is matched.
+     */
+    private fun agreement(ours: FloatArray, phone: FloatArray, valid: FloatArray, w: Int, h: Int, lightness: Boolean): FloatArray {
         val n = w * h
         val lo = FloatArray(n) { luma(ours, it).toFloat() }
         val lp = FloatArray(n) { luma(phone, it).toFloat() }
@@ -130,8 +427,12 @@ internal object Guided {
             val ncc = (mop[i] - mo[i] * mp[i]) / sqrt(max(co * cp, 1e-8f))
             val structured = ((sqrt(max(min(co, cp), 0f)) - 0.01f) / 0.02f).coerceIn(0f, 1f)
             val same = 1 - structured * (1 - ((ncc - 0.3f) / 0.4f).coerceIn(0f, 1f))
-            val d = (mo[i] - mp[i]) / 0.12f
-            same * exp(-d * d)
+            if (lightness) {
+                val d = (mo[i] - mp[i]) / 0.12f
+                same * exp(-d * d)
+            } else {
+                same
+            }
         }
     }
 
@@ -153,11 +454,10 @@ internal object Guided {
     }
 
     /** The prototype's `fit_lut`: each node the weighted mean of the phone's colors around it, leaning on the affine transform where few colors are. */
-    private fun fitLut(ours: FloatArray, phone: FloatArray, valid: FloatArray, safe: DoubleArray, priorWeight: Double = 200.0): FloatArray {
+    private fun fitLut(ours: FloatArray, phone: FloatArray, valid: FloatArray, priorWeight: Double = 200.0): FloatArray {
         val s = LUT
         val num = DoubleArray(s * s * s * 3)
         val den = DoubleArray(s * s * s)
-        // The table's own affine prior: fitted where the weight is above 0.05 (the prototype's), not the 0.3 of the safe transform
         val prior = globalAffine(ours, phone, valid, 0.05f)
         for (i in valid.indices) {
             val w = valid[i].toDouble()
@@ -185,14 +485,14 @@ internal object Guided {
                 lut[node * 3 + c] = (num[node * 3 + c] + priorWeight * p) / (den[node] + priorWeight)
             }
         }
-        // A little smoothing between neighbouring colors (5 taps, σ 0.7, edges repeated – the prototype's cv2_blur_axis)
+        // A little smoothing between neighboring colors (5 taps, σ 0.7, edges repeated – the prototype's cv2_blur_axis)
         var out = lut
         for (axis in 0 until 3) out = blurAxis(out, intArrayOf(s, s, s), 3, axis, 0.7)
         return FloatArray(out.size) { out[it].toFloat() }
     }
 
     /** The table on an RGB picture (trilinear between the nodes). */
-    fun applyLut(rgb: FloatArray, lut: FloatArray): FloatArray {
+    private fun applyLut(rgb: FloatArray, lut: FloatArray): FloatArray {
         val s = LUT
         val n = rgb.size / 3
         val out = FloatArray(rgb.size)
@@ -221,9 +521,8 @@ internal object Guided {
 
     /**
      * The prototype's `fit_light` (its `fit_grid` on the lightness, weighted): per (row cell, column cell, brightness bin) an affine transform of
-     * [l, l, l, 1] leaning on the whole picture's one where a cell has little to go by, smoothed across the grid weighing each cell by its samples (D43 A:
-     * a cell with plenty keeps its own fit, an empty one takes its neighbours'; a plain smoothing mixed a wall with empty brightness bins and left it
-     * 4–5 L* darker than the phone's); reduced to (gain, offset) of the lightness.
+     * [l, l, l, 1] leaning on the whole picture's one where a cell has little to go by, smoothed across the grid weighing each cell by its samples (a cell
+     * with plenty keeps its own fit, an empty one takes its neighbors'); reduced to (gain, offset) of the lightness.
      */
     private fun fitLight(ours: FloatArray, phone: FloatArray, valid: FloatArray, w: Int, h: Int, ridge: Double = 1e-3): Triple<FloatArray, Int, Int> {
         val gy = CELLS * h / max(h, w) + 1
@@ -330,42 +629,144 @@ internal object Guided {
         return Array(n) { row -> DoubleArray(r[row].size) { r[row][it] / m[row][row] } }
     }
 
+    /** OpenCV's pyrDown, pyrUp and linear resize on single-channel pictures, as the GPU's [Shaders.pyrDown] and its up-sampling do them. */
+    internal object Pyramid {
+        class Level(val width: Int, val height: Int, val values: FloatArray)
+
+        /** A Gaussian pyramid of [levels] + 1 levels and its [levels] octaves (each level minus the next one up-sampled). */
+        fun build(values: FloatArray, w: Int, h: Int, levels: Int): Pair<List<Level>, List<Level>> {
+            val g = ArrayList<Level>()
+            g += Level(w, h, values)
+            for (l in 1..levels) g += down(g[l - 1])
+            val bands = (0 until levels).map { j ->
+                val up = up(g[j + 1], g[j].width, g[j].height)
+                Level(g[j].width, g[j].height, FloatArray(g[j].values.size) { g[j].values[it] - up[it] })
+            }
+            return g to bands
+        }
+
+        /** 5 × 5 binomial, mirrored (reflect 101), every other pixel: (w + 1) / 2 × (h + 1) / 2. */
+        fun down(src: Level): Level {
+            val k = floatArrayOf(1f, 4f, 6f, 4f, 1f)
+            val ow = (src.width + 1) / 2
+            val oh = (src.height + 1) / 2
+            val out = FloatArray(ow * oh)
+            for (y in 0 until oh) for (x in 0 until ow) {
+                var sum = 0f
+                for (j in 0 until 5) {
+                    val yy = Stats.reflect(y * 2 + j - 2, src.height)
+                    var line = 0f
+                    for (i in 0 until 5) line += k[i] * src.values[yy * src.width + Stats.reflect(x * 2 + i - 2, src.width)]
+                    sum += k[j] * line
+                }
+                out[y * ow + x] = sum / 256f
+            }
+            return Level(ow, oh, out)
+        }
+
+        /** OpenCV's pyrUp to [ow] × [oh]: even outputs (1, 6, 1) / 8 around their source, odd ones (½, ½); left and top mirrored, right and bottom repeated. */
+        fun up(src: Level, ow: Int, oh: Int): FloatArray {
+            val out = FloatArray(ow * oh)
+            val ax = IntArray(3)
+            val ay = IntArray(3)
+            val wx = FloatArray(3)
+            val wy = FloatArray(3)
+            for (y in 0 until oh) {
+                taps(y, src.height, ay, wy)
+                for (x in 0 until ow) {
+                    taps(x, src.width, ax, wx)
+                    var sum = 0f
+                    for (j in 0 until 3) {
+                        var line = 0f
+                        for (i in 0 until 3) line += wx[i] * src.values[ay[j] * src.width + ax[i]]
+                        sum += wy[j] * line
+                    }
+                    out[y * ow + x] = sum
+                }
+            }
+            return out
+        }
+
+        private fun taps(x: Int, n: Int, at: IntArray, w: FloatArray) {
+            if (n == 1) {
+                at.fill(0)
+                w[0] = 1f; w[1] = 0f; w[2] = 0f
+                return
+            }
+            if (x and 1 == 0) {
+                val i = x / 2
+                at[0] = if (i - 1 < 0) 1 else i - 1
+                at[1] = i
+                at[2] = min(i + 1, n - 1)
+                w[0] = 1f / 8; w[1] = 6f / 8; w[2] = 1f / 8
+            } else {
+                val i = (x - 1) / 2
+                at[0] = i
+                at[1] = min(i + 1, n - 1)
+                at[2] = i
+                w[0] = 0.5f; w[1] = 0.5f; w[2] = 0f
+            }
+        }
+
+        /** OpenCV's linear resize (half-pixel centers, the edge held). */
+        fun resizeLinear(src: Level, ow: Int, oh: Int): FloatArray {
+            val out = FloatArray(ow * oh)
+            for (y in 0 until oh) {
+                val (y0, y1, fy) = position(y, oh, src.height)
+                for (x in 0 until ow) {
+                    val (x0, x1, fx) = position(x, ow, src.width)
+                    val top = src.values[y0 * src.width + x0] * (1 - fx) + src.values[y0 * src.width + x1] * fx
+                    val bottom = src.values[y1 * src.width + x0] * (1 - fx) + src.values[y1 * src.width + x1] * fx
+                    out[y * ow + x] = top * (1 - fy) + bottom * fy
+                }
+            }
+            return out
+        }
+
+        private fun position(o: Int, outSize: Int, inSize: Int): Triple<Int, Int, Float> {
+            val at = (o + 0.5f) * inSize / outSize - 0.5f
+            var i0 = floor(at).toInt()
+            var f = at - i0
+            if (at < 0) {
+                i0 = 0
+                f = 0f
+            }
+            if (i0 >= inSize - 1) {
+                i0 = inSize - 1
+                f = 0f
+            }
+            return Triple(i0, min(i0 + 1, inSize - 1), f)
+        }
+    }
+
     /**
      * Where the phone's photo lies on ours: a scale and a shift (both pictures lie as the sensor does; the phone's frame is a little narrower – 14.6 %
      * at 1× on the Pixel – and shifted by the hand between the two). The scale searched coarse to fine, the shift by phase correlation at each.
      */
     private object Registration {
-        class Placed(val rgb: FloatArray, val inside: BooleanArray, val scale: Double, val score: Double)
-
-        fun place(ours: FloatArray, w: Int, h: Int, fullWidth: Int, fullHeight: Int, guide: GuideImage): Placed? {
+        fun place(ours: FloatArray, w: Int, h: Int, fullWidth: Int, fullHeight: Int, guide: GuideImage): Placement? {
             val gray = FloatArray(w * h) { luma(ours, it).toFloat() }
+            // The search on a quarter of the photo's size, as it was tuned: each of our small pixels covers 8 × 8 of ours, which a finer photo's single
+            // samples would alias (a lower peak)
+            val search = if (guide.subsample < 4 && 4 % guide.subsample == 0) guide.reduced(4 / guide.subsample) else guide
             // The guide's pixels per our full-size pixel, taking both pictures' full widths into account
-            val guideFull = guide.width.toDouble() * guide.subsample
+            val guideFull = search.width.toDouble() * search.subsample
             val base = guideFull / fullWidth * guide.zoom.coerceAtLeast(1.0)
             // The scale on a half-size copy, coarse (2 % steps over the lenses' possible crops) then 0.4 % around the best; last 0.1 % steps with the
             // shift on the full small copy, ±1.2 % (the half-size peak can sit a step or two off where people moved; a scale off by 0.2 % already moves
             // the corners by half a small pixel)
-            val half = Search(gray, w, h, fullWidth, fullHeight, guide, step = 2)
+            val half = Search(gray, w, h, fullWidth, fullHeight, search, step = 2)
             val coarse = half.best((0..40).map { base * (0.85 + it * 0.02) }) ?: return null
             val fine = half.best((-5..5).map { coarse.scale + it * base * 0.004 }) ?: return null
-            val best = Search(gray, w, h, fullWidth, fullHeight, guide, step = 1).best((-12..12).map { fine.scale + it * base * 0.001 }) ?: return null
+            val best = Search(gray, w, h, fullWidth, fullHeight, search, step = 1).best((-12..12).map { fine.scale + it * base * 0.001 }) ?: return null
             // A weak or edge-of-range peak: not the same picture
             if (best.score < MIN_SCORE) return null
-            val rgb = FloatArray(w * h * 3)
-            val inside = BooleanArray(w * h)
-            for (v in 0 until h) for (u in 0 until w) {
-                val (gx, gy) = toGuide(u, v, w, h, fullWidth, fullHeight, guide, best.scale, best.tx, best.ty)
-                if (gx < 0 || gy < 0 || gx > guide.width - 1 || gy > guide.height - 1) continue
-                val i = v * w + u
-                inside[i] = true
-                for (c in 0 until 3) rgb[i * 3 + c] = bilinear(guide, gx, gy, c)
-            }
-            return Placed(rgb, inside, best.scale, best.score)
+            return Placement(guide, fullWidth, fullHeight, best.scale, best.tx, best.ty, best.score)
         }
 
         private class Candidate(val scale: Double, val tx: Double, val ty: Double, val score: Double)
 
-        /** Our small pixel (u, v) (the centre of its 8 × 8 block) in the guide's pixels: around both centres, at [scale], shifted by (tx, ty) guide pixels. */
+        /** Our cell (u, v) of a [w] × [h] grid (its center) in the guide's pixels: around both centers, at [scale], shifted by (tx, ty) guide pixels. */
         private fun toGuide(u: Int, v: Int, w: Int, h: Int, fullWidth: Int, fullHeight: Int, guide: GuideImage, scale: Double, tx: Double, ty: Double): Pair<Double, Double> {
             val px = (u + 0.5) * fullWidth / w - fullWidth / 2.0
             val py = (v + 0.5) * fullHeight / h - fullHeight / 2.0
@@ -375,19 +776,24 @@ internal object Guided {
             return gx to gy
         }
 
-        private fun bilinear(guide: GuideImage, x: Double, y: Double, c: Int): Float {
+        /** The photo's RGB at (x, y) (bilinear, the edge held), added to [into]. */
+        fun bilinear(guide: GuideImage, x: Double, y: Double, into: FloatArray) {
             val x0 = floor(x).toInt().coerceIn(0, guide.width - 1)
             val y0 = floor(y).toInt().coerceIn(0, guide.height - 1)
             val x1 = min(x0 + 1, guide.width - 1)
             val y1 = min(y0 + 1, guide.height - 1)
             val fx = (x - x0).toFloat().coerceIn(0f, 1f)
             val fy = (y - y0).toFloat().coerceIn(0f, 1f)
-            val at = { xx: Int, yy: Int -> guide.rgb[(yy * guide.width + xx) * 3 + c] }
-            return (at(x0, y0) * (1 - fx) + at(x1, y0) * fx) * (1 - fy) + (at(x0, y1) * (1 - fx) + at(x1, y1) * fx) * fy
+            for (c in 0 until 3) {
+                into[c] += (guide.at(x0, y0, c) * (1 - fx) + guide.at(x1, y0, c) * fx) * (1 - fy) + (guide.at(x0, y1, c) * (1 - fx) + guide.at(x1, y1, c) * fx) * fy
+            }
         }
 
-        private fun guideGray(guide: GuideImage, x: Double, y: Double): Float =
-            (LUMA[0] * bilinear(guide, x, y, 0) + LUMA[1] * bilinear(guide, x, y, 1) + LUMA[2] * bilinear(guide, x, y, 2)).toFloat()
+        private fun guideGray(guide: GuideImage, x: Double, y: Double): Float {
+            val rgb = FloatArray(3)
+            bilinear(guide, x, y, rgb)
+            return (LUMA[0] * rgb[0] + LUMA[1] * rgb[1] + LUMA[2] * rgb[2]).toFloat()
+        }
 
         /** Phase correlation of our gray (every [step]-th pixel) against the guide resampled at a scale, unshifted: the scale's shift and peak. */
         private class Search(val gray: FloatArray, val w: Int, val h: Int, val fullWidth: Int, val fullHeight: Int, val guide: GuideImage, val step: Int) {

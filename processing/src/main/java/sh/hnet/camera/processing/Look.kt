@@ -62,7 +62,7 @@ data class Look(
     val midtones: Float = 0.5f,
     /**
      * Local contrast in the bright parts only (from [clarityLow] over 0.2 up), its base a guided filter of [clarityRadius] ‰ of the longer side. Off
-     * since D43 A: at 1 it doubled a lamp's shadows and damp on bright walls; the phone's photo gives that scale since D39.
+     * since D43 A: at 1 it doubled a lamp's shadows and damp on bright walls; the phone's photo gives that scale (D45: its detail per octave).
      */
     val clarity: Float = 0f,
     val clarityLow: Float = 0.5f,
