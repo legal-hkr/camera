@@ -561,11 +561,15 @@ void main() {
 }
 """
 
-    /** The global curve: black point and stretch, the S curve, the mid-tones' lift; also (v, v²) for the local contrast's guided filter. */
+    /**
+     * The global curve: black point and stretch, the S curve, the mid-tones' lift; also (v, v²) for the local contrast's guided filter when [withMoments]
+     * (without the local contrast nothing reads them, and a 1 × 1 image stands in).
+     */
     const val CURVE = HEAD + GRID + """
 layout(binding = 0) uniform sampler2D fused;
 layout(r32f, binding = 0) writeonly uniform highp image2D dst;
 layout(rgba32f, binding = 1) writeonly uniform highp image2D moments;
+uniform int withMoments;
 uniform float black;
 uniform float blackSoft;
 uniform float scale;
@@ -582,7 +586,7 @@ void main() {
     v = v - contrast * sin(6.283185307179586 * v) / 6.283185307179586;
     v = v + midtones * v * (1.0 - v) * (1.0 - v);
     imageStore(dst, p, vec4(v));
-    imageStore(moments, p, vec4(v, v * v, 0.0, 0.0));
+    if (withMoments != 0) imageStore(moments, p, vec4(v, v * v, 0.0, 0.0));
 }
 """
 

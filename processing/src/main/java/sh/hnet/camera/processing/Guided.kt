@@ -130,18 +130,19 @@ internal object Guided {
         }
 
         /** Each cell of a [w] × [h] grid inside the photo given its mean RGB ([take]); which cells are inside. */
-        private inline fun cells(w: Int, h: Int, take: (Int, FloatArray) -> Unit): BooleanArray {
+        private inline fun cells(w: Int, h: Int, crossinline take: (Int, FloatArray) -> Unit): BooleanArray {
             val inside = BooleanArray(w * h)
             val f = guide.subsample.toDouble()
             val stepX = scale * fullWidth / w / f
             val stepY = scale * fullHeight / h / f
             val kx = kotlin.math.ceil(stepX).toInt().coerceAtLeast(1)
             val ky = kotlin.math.ceil(stepY).toInt().coerceAtLeast(1)
-            val sum = FloatArray(3)
-            for (v in 0 until h) {
-                // Registration.toGuide, inline (no pair per cell: a half-size grid has 3 million cells)
+            // Each row on its own (the rows spread over the cores)
+            Stats.parallel(h) { v ->
+                val sum = FloatArray(3)
+                // The guide's coordinates (Registration.guideX and guideY rearranged), inline: a half-size grid has 3 million cells
                 val gy = ((v + 0.5) * fullHeight / h - fullHeight / 2.0) * scale / f + (guide.height / 2.0 + ty / f) - 0.5
-                if (gy - stepY / 2 < -0.5 || gy + stepY / 2 > guide.height - 0.5) continue
+                if (gy - stepY / 2 < -0.5 || gy + stepY / 2 > guide.height - 0.5) return@parallel
                 for (u in 0 until w) {
                     val gx = ((u + 0.5) * fullWidth / w - fullWidth / 2.0) * scale / f + (guide.width / 2.0 + tx / f) - 0.5
                     if (gx - stepX / 2 < -0.5 || gx + stepX / 2 > guide.width - 0.5) continue
@@ -210,7 +211,14 @@ internal object Guided {
         }
         if (count < CURVE_BINS * 20) return null
         // Ours sorted, the photo's values following: each bin a run of the sorted values
-        val order = (0 until count).sortedBy { lo[it] }
+        // By our value, ties by place (a stable sort's order), as keys of the value's sortable bits and the index – no boxed index per place
+        val keys = LongArray(count) { i ->
+            val bits = java.lang.Float.floatToIntBits(lo[i])
+            // Negative floats' magnitude bits turned round, so the signed integers order as the floats do
+            val sortable = if (bits < 0) bits xor Int.MAX_VALUE else bits
+            (sortable.toLong() shl 32) or i.toLong()
+        }.also { it.sort() }
+        val order = IntArray(count) { (keys[it] and 0xffffffffL).toInt() }
         val sortedO = FloatArray(count) { lo[order[it]] }
         val sortedP = FloatArray(count) { lp[order[it]] }
         val edges = DoubleArray(CURVE_BINS + 1) { percentileSorted(sortedO, it * 100.0 / CURVE_BINS) }
@@ -272,7 +280,8 @@ internal object Guided {
         val (gp, bp) = Pyramid.build(photo.rgb, w, h, levels)
         val rows = L_CENTERS.size
         val columns = A_CENTERS.size
-        val fitted = ArrayList<FloatArray>()
+        // One octave after another (their inner loops use every core; all at once held 80 MB more for little gain)
+        val fitted = arrayOfNulls<FloatArray>(levels)
         for (j in 0 until levels) {
             val lw = go[j].width
             val lh = go[j].height
@@ -314,9 +323,9 @@ internal object Guided {
                     table[row * columns + c] = table[row * columns + filled.minBy { abs(it - c) }]
                 }
             }
-            fitted += FloatArray(table.size) { table[it].coerceIn(GAIN_MIN, GAIN_MAX) }
+            fitted[j] = FloatArray(table.size) { table[it].coerceIn(GAIN_MIN, GAIN_MAX) }
         }
-        val all = List(FIT_SHIFT) { fitted[0] } + fitted
+        val all = List(FIT_SHIFT) { fitted[0]!! } + fitted.map { it!! }
         return FloatArray(LEVELS * rows * columns) { all[it / (rows * columns)][it % (rows * columns)] }
     }
 
@@ -393,31 +402,42 @@ internal object Guided {
     /** A mask shrunk by [r] pixels (a (2r+1)² minimum; outside the picture counts as inside, as OpenCV's erosion's border). */
     private fun erode(mask: BooleanArray, w: Int, h: Int, r: Int): BooleanArray {
         // Separable: a row's minimum, then the column's
-        val across = BooleanArray(w * h) { i ->
-            val y = i / w
-            val x = i % w
-            (max(x - r, 0)..min(x + r, w - 1)).all { mask[y * w + it] }
+        val across = BooleanArray(w * h)
+        Stats.parallel(h) { y ->
+            for (x in 0 until w) {
+                var all = true
+                for (k in max(x - r, 0)..min(x + r, w - 1)) if (!mask[y * w + k]) all = false
+                across[y * w + x] = all
+            }
         }
-        return BooleanArray(w * h) { i ->
-            val y = i / w
-            val x = i % w
-            (max(y - r, 0)..min(y + r, h - 1)).all { across[it * w + x] }
+        val out = BooleanArray(w * h)
+        Stats.parallel(h) { y ->
+            for (x in 0 until w) {
+                var all = true
+                for (k in max(y - r, 0)..min(y + r, h - 1)) if (!across[k * w + x]) all = false
+                out[y * w + x] = all
+            }
         }
+        return out
     }
 
     /** OpenCV's normalized box filter (mirrored borders, reflect 101). */
     private fun box(values: FloatArray, w: Int, h: Int, r: Int): FloatArray {
         val across = FloatArray(w * h)
-        for (y in 0 until h) for (x in 0 until w) {
-            var s = 0.0
-            for (k in -r..r) s += values[y * w + Stats.reflect(x + k, w)]
-            across[y * w + x] = (s / (2 * r + 1)).toFloat()
+        Stats.parallel(h) { y ->
+            for (x in 0 until w) {
+                var s = 0.0
+                for (k in -r..r) s += values[y * w + Stats.reflect(x + k, w)]
+                across[y * w + x] = (s / (2 * r + 1)).toFloat()
+            }
         }
         val out = FloatArray(w * h)
-        for (y in 0 until h) for (x in 0 until w) {
-            var s = 0.0
-            for (k in -r..r) s += across[Stats.reflect(y + k, h) * w + x]
-            out[y * w + x] = (s / (2 * r + 1)).toFloat()
+        Stats.parallel(h) { y ->
+            for (x in 0 until w) {
+                var s = 0.0
+                for (k in -r..r) s += across[Stats.reflect(y + k, h) * w + x]
+                out[y * w + x] = (s / (2 * r + 1)).toFloat()
+            }
         }
         return out
     }
@@ -430,15 +450,20 @@ internal object Guided {
         val n = w * h
         val lo = FloatArray(n) { luma(ours, it).toFloat() }
         val lp = FloatArray(n) { luma(phone, it).toFloat() }
-        val inside = (0 until n).filter { valid[it] > 0.5f }
-        if (inside.size < 16) return FloatArray(n)
-        val vo = FloatArray(inside.size) { lo[inside[it]] }
-        val vp = FloatArray(inside.size) { lp[inside[it]] }
-        val qo = doubleArrayOf(Stats.percentile(vo, 25.0), Stats.percentile(vo, 75.0))
-        val qp = doubleArrayOf(Stats.percentile(vp, 25.0), Stats.percentile(vp, 75.0))
+        var count = 0
+        for (i in 0 until n) if (valid[i] > 0.5f) count++
+        if (count < 16) return FloatArray(n)
+        val inside = IntArray(count)
+        var at = 0
+        for (i in 0 until n) if (valid[i] > 0.5f) inside[at++] = i
+        // Each sorted once for its three percentiles (Stats.percentile sorts a copy each time)
+        val vo = FloatArray(inside.size) { lo[inside[it]] }.also { it.sort() }
+        val vp = FloatArray(inside.size) { lp[inside[it]] }.also { it.sort() }
+        val qo = doubleArrayOf(percentileSorted(vo, 25.0), percentileSorted(vo, 75.0))
+        val qp = doubleArrayOf(percentileSorted(vp, 25.0), percentileSorted(vp, 75.0))
         val slope = (qp[1] - qp[0]) / max(qo[1] - qo[0], 1e-3)
-        val mo0 = Stats.percentile(vo, 50.0)
-        val mp0 = Stats.percentile(vp, 50.0)
+        val mo0 = percentileSorted(vo, 50.0)
+        val mp0 = percentileSorted(vp, 50.0)
         val matched = FloatArray(n) { ((lo[it] - mo0) * slope + mp0).toFloat() }
         val mo = box(matched, w, h, 3)
         val mp = box(lp, w, h, 3)
@@ -486,15 +511,25 @@ internal object Guided {
         for (i in valid.indices) {
             val w = valid[i].toDouble()
             if (valid[i] <= 0.05f) continue
-            val pos = DoubleArray(3) { ours[i * 3 + it].toDouble().coerceIn(0.0, 1.0) * (s - 1) }
-            val i0 = IntArray(3) { floor(pos[it]).toInt() }
-            val f = DoubleArray(3) { pos[it] - i0[it] }
+            // No arrays per pixel (the same arithmetic in the same order)
+            val p0 = ours[i * 3].toDouble().coerceIn(0.0, 1.0) * (s - 1)
+            val p1 = ours[i * 3 + 1].toDouble().coerceIn(0.0, 1.0) * (s - 1)
+            val p2 = ours[i * 3 + 2].toDouble().coerceIn(0.0, 1.0) * (s - 1)
+            val a0 = floor(p0).toInt()
+            val a1 = floor(p1).toInt()
+            val a2 = floor(p2).toInt()
+            val f0 = p0 - a0
+            val f1 = p1 - a1
+            val f2 = p2 - a2
             for (d in 0 until 8) {
-                val o = intArrayOf((d shr 2) and 1, (d shr 1) and 1, d and 1)
-                val idx = IntArray(3) { min(i0[it] + o[it], s - 1) }
+                val o0 = (d shr 2) and 1
+                val o1 = (d shr 1) and 1
+                val o2 = d and 1
                 var wt = w
-                for (k in 0 until 3) wt *= if (o[k] == 1) f[k] else 1 - f[k]
-                val node = (idx[0] * s + idx[1]) * s + idx[2]
+                wt *= if (o0 == 1) f0 else 1 - f0
+                wt *= if (o1 == 1) f1 else 1 - f1
+                wt *= if (o2 == 1) f2 else 1 - f2
+                val node = (min(a0 + o0, s - 1) * s + min(a1 + o1, s - 1)) * s + min(a2 + o2, s - 1)
                 den[node] += wt
                 for (c in 0 until 3) num[node * 3 + c] += wt * phone[i * 3 + c]
             }
@@ -520,18 +555,28 @@ internal object Guided {
         val s = LUT
         val n = rgb.size / 3
         val out = FloatArray(rgb.size)
-        for (i in 0 until n) {
-            val pos = FloatArray(3) { rgb[i * 3 + it].coerceIn(0f, 1f) * (s - 1) }
-            val i0 = IntArray(3) { floor(pos[it]).toInt() }
-            val f = FloatArray(3) { pos[it] - i0[it] }
+        Stats.parallel(n) { i ->
+            val p0 = rgb[i * 3].coerceIn(0f, 1f) * (s - 1)
+            val p1 = rgb[i * 3 + 1].coerceIn(0f, 1f) * (s - 1)
+            val p2 = rgb[i * 3 + 2].coerceIn(0f, 1f) * (s - 1)
+            val a0 = floor(p0).toInt()
+            val a1 = floor(p1).toInt()
+            val a2 = floor(p2).toInt()
+            val f0 = p0 - a0
+            val f1 = p1 - a1
+            val f2 = p2 - a2
             var r = 0f
             var g = 0f
             var b = 0f
             for (d in 0 until 8) {
-                val o = intArrayOf((d shr 2) and 1, (d shr 1) and 1, d and 1)
+                val o0 = (d shr 2) and 1
+                val o1 = (d shr 1) and 1
+                val o2 = d and 1
                 var wt = 1f
-                for (k in 0 until 3) wt *= if (o[k] == 1) f[k] else 1 - f[k]
-                val node = ((min(i0[0] + o[0], s - 1) * s) + min(i0[1] + o[1], s - 1)) * s + min(i0[2] + o[2], s - 1)
+                wt *= if (o0 == 1) f0 else 1 - f0
+                wt *= if (o1 == 1) f1 else 1 - f1
+                wt *= if (o2 == 1) f2 else 1 - f2
+                val node = ((min(a0 + o0, s - 1) * s) + min(a1 + o1, s - 1)) * s + min(a2 + o2, s - 1)
                 r += wt * lut[node * 3]
                 g += wt * lut[node * 3 + 1]
                 b += wt * lut[node * 3 + 2]
@@ -556,11 +601,15 @@ internal object Guided {
         val xty = DoubleArray(gy * gx * bins * 4)
         val g = Array(4) { DoubleArray(4) }
         val gb = Array(4) { DoubleArray(1) }
+        val x = DoubleArray(4)
         for (yy in 0 until h) for (xx in 0 until w) {
             val i = yy * w + xx
             val lo = luma(ours, i).coerceIn(1e-3, 1.0)
             val lp = luma(phone, i).coerceIn(1e-3, 1.0)
-            val x = doubleArrayOf(lo, lo, lo, 1.0)
+            x[0] = lo
+            x[1] = lo
+            x[2] = lo
+            x[3] = 1.0
             val v = valid[i].toDouble()
             for (r in 0 until 4) {
                 for (c in 0 until 4) g[r][c] += v * x[r] * x[c]
@@ -675,15 +724,17 @@ internal object Guided {
             val ow = (src.width + 1) / 2
             val oh = (src.height + 1) / 2
             val out = FloatArray(ow * oh)
-            for (y in 0 until oh) for (x in 0 until ow) {
-                var sum = 0f
-                for (j in 0 until 5) {
-                    val yy = Stats.reflect(y * 2 + j - 2, src.height)
-                    var line = 0f
-                    for (i in 0 until 5) line += k[i] * src.values[yy * src.width + Stats.reflect(x * 2 + i - 2, src.width)]
-                    sum += k[j] * line
+            Stats.parallel(oh) { y ->
+                for (x in 0 until ow) {
+                    var sum = 0f
+                    for (j in 0 until 5) {
+                        val yy = Stats.reflect(y * 2 + j - 2, src.height)
+                        var line = 0f
+                        for (i in 0 until 5) line += k[i] * src.values[yy * src.width + Stats.reflect(x * 2 + i - 2, src.width)]
+                        sum += k[j] * line
+                    }
+                    out[y * ow + x] = sum / 256f
                 }
-                out[y * ow + x] = sum / 256f
             }
             return Level(ow, oh, out)
         }
@@ -691,11 +742,11 @@ internal object Guided {
         /** OpenCV's pyrUp to [ow] × [oh]: even outputs (1, 6, 1) / 8 around their source, odd ones (½, ½); left and top mirrored, right and bottom repeated. */
         fun up(src: Level, ow: Int, oh: Int): FloatArray {
             val out = FloatArray(ow * oh)
-            val ax = IntArray(3)
-            val ay = IntArray(3)
-            val wx = FloatArray(3)
-            val wy = FloatArray(3)
-            for (y in 0 until oh) {
+            Stats.parallel(oh) { y ->
+                val ax = IntArray(3)
+                val ay = IntArray(3)
+                val wx = FloatArray(3)
+                val wy = FloatArray(3)
                 taps(y, src.height, ay, wy)
                 for (x in 0 until ow) {
                     taps(x, src.width, ax, wx)
@@ -735,7 +786,7 @@ internal object Guided {
         /** OpenCV's linear resize (half-pixel centers, the edge held). */
         fun resizeLinear(src: Level, ow: Int, oh: Int): FloatArray {
             val out = FloatArray(ow * oh)
-            for (y in 0 until oh) {
+            Stats.parallel(oh) { y ->
                 val (y0, y1, fy) = position(y, oh, src.height)
                 for (x in 0 until ow) {
                     val (x0, x1, fx) = position(x, ow, src.width)
@@ -790,14 +841,18 @@ internal object Guided {
 
         private class Candidate(val scale: Double, val tx: Double, val ty: Double, val score: Double)
 
-        /** Our cell (u, v) of a [w] × [h] grid (its center) in the guide's pixels: around both centers, at [scale], shifted by (tx, ty) guide pixels. */
-        private fun toGuide(u: Int, v: Int, w: Int, h: Int, fullWidth: Int, fullHeight: Int, guide: GuideImage, scale: Double, tx: Double, ty: Double): Pair<Double, Double> {
+        /** Our cell u of a [w]-wide grid (its center) in the guide's pixels across: around both centers, at [scale], shifted by [tx] guide pixels. */
+        private fun guideX(u: Int, w: Int, fullWidth: Int, guide: GuideImage, scale: Double, tx: Double): Double {
             val px = (u + 0.5) * fullWidth / w - fullWidth / 2.0
+            val f = guide.subsample.toDouble()
+            return (px * scale + guide.width * f / 2.0 + tx) / f - 0.5
+        }
+
+        /** As [guideX], down. */
+        private fun guideY(v: Int, h: Int, fullHeight: Int, guide: GuideImage, scale: Double, ty: Double): Double {
             val py = (v + 0.5) * fullHeight / h - fullHeight / 2.0
             val f = guide.subsample.toDouble()
-            val gx = (px * scale + guide.width * f / 2.0 + tx) / f - 0.5
-            val gy = (py * scale + guide.height * f / 2.0 + ty) / f - 0.5
-            return gx to gy
+            return (py * scale + guide.height * f / 2.0 + ty) / f - 0.5
         }
 
         /** The photo's RGB at (x, y) (bilinear, the edge held), added to [into]. */
@@ -813,10 +868,20 @@ internal object Guided {
             }
         }
 
+        /** The photo's luma at (x, y), bilinear (no array per sample: the search takes millions). */
         private fun guideGray(guide: GuideImage, x: Double, y: Double): Float {
-            val rgb = FloatArray(3)
-            bilinear(guide, x, y, rgb)
-            return (LUMA[0] * rgb[0] + LUMA[1] * rgb[1] + LUMA[2] * rgb[2]).toFloat()
+            val x0 = floor(x).toInt().coerceIn(0, guide.width - 1)
+            val y0 = floor(y).toInt().coerceIn(0, guide.height - 1)
+            val x1 = min(x0 + 1, guide.width - 1)
+            val y1 = min(y0 + 1, guide.height - 1)
+            val fx = (x - x0).toFloat().coerceIn(0f, 1f)
+            val fy = (y - y0).toFloat().coerceIn(0f, 1f)
+            var gray = 0.0
+            for (c in 0 until 3) {
+                val v = (guide.at(x0, y0, c) * (1 - fx) + guide.at(x1, y0, c) * fx) * (1 - fy) + (guide.at(x0, y1, c) * (1 - fx) + guide.at(x1, y1, c) * fx) * fy
+                gray += LUMA[c] * v
+            }
+            return gray.toFloat()
         }
 
         /** Phase correlation of our gray (every [step]-th pixel) against the guide resampled at a scale, unshifted: the scale's shift and peak. */
@@ -838,7 +903,8 @@ internal object Guided {
                 val im = DoubleArray(n * n)
                 var inside = 0
                 fill(re, n, sw, sh) { x, y ->
-                    val (gx, gy) = toGuide(x * step, y * step, w, h, fullWidth, fullHeight, guide, scale, 0.0, 0.0)
+                    val gx = guideX(x * step, w, fullWidth, guide, scale, 0.0)
+                    val gy = guideY(y * step, h, fullHeight, guide, scale, 0.0)
                     if (gx < 0 || gy < 0 || gx > guide.width - 1 || gy > guide.height - 1) Double.NaN else guideGray(guide, gx, gy).toDouble().also { inside++ }
                 }
                 // Too little of ours under the photo to tell (the zoom makes it narrower: a quarter of the share expected)

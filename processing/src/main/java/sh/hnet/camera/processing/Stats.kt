@@ -28,21 +28,31 @@ internal object Stats {
         return j
     }
 
-    /** A Gaussian blur of a small single-channel picture (row by row). */
+    /**
+     * [body] for each of 0 until [count], spread over the processor's cores: for loops whose every index writes only its own results (the same
+     * results as one after another, in any order).
+     */
+    inline fun parallel(count: Int, crossinline body: (Int) -> Unit) = java.util.stream.IntStream.range(0, count).parallel().forEach { body(it) }
+
+    /** A Gaussian blur of a single-channel picture (row by row, the rows spread over the cores). */
     fun blur(values: FloatArray, width: Int, height: Int, sigma: Double): FloatArray {
         val kernel = gaussianKernel(sigma)
         val r = kernel.size / 2
         val across = FloatArray(values.size)
-        for (y in 0 until height) for (x in 0 until width) {
-            var sum = 0f
-            for (k in kernel.indices) sum += kernel[k] * values[y * width + reflect(x + k - r, width)]
-            across[y * width + x] = sum
+        parallel(height) { y ->
+            for (x in 0 until width) {
+                var sum = 0f
+                for (k in kernel.indices) sum += kernel[k] * values[y * width + reflect(x + k - r, width)]
+                across[y * width + x] = sum
+            }
         }
         val out = FloatArray(values.size)
-        for (y in 0 until height) for (x in 0 until width) {
-            var sum = 0f
-            for (k in kernel.indices) sum += kernel[k] * across[reflect(y + k - r, height) * width + x]
-            out[y * width + x] = sum
+        parallel(height) { y ->
+            for (x in 0 until width) {
+                var sum = 0f
+                for (k in kernel.indices) sum += kernel[k] * across[reflect(y + k - r, height) * width + x]
+                out[y * width + x] = sum
+            }
         }
         return out
     }

@@ -952,8 +952,11 @@ private class Pass(
         stats["top"] = top
         stats["stretch"] = scale
         val curve = gpu.texture(w, h, GLES30.GL_R32F)
-        val moments = gpu.texture(w, h, GLES30.GL_RGBA32F)
+        // The moments only for the local contrast (a full-size texture of four floats otherwise made for nothing)
+        val clarity = look.clarity != 0f
+        val moments = if (clarity) gpu.texture(w, h, GLES30.GL_RGBA32F) else gpu.texture(1, 1, GLES30.GL_RGBA32F)
         gpu.run(Shaders.CURVE, w, h, samplers = listOf(fused), images = listOf(curve, moments)) {
+            int("withMoments", if (clarity) 1 else 0)
             float("black", black.toFloat())
             float("blackSoft", look.blackSoft)
             float("scale", scale.toFloat())
@@ -961,7 +964,7 @@ private class Pass(
             float("midtones", look.midtones)
             ints("size", w, h)
         }
-        if (look.clarity == 0f) {
+        if (!clarity) {
             moments.close()
             return curve
         }
