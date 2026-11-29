@@ -33,6 +33,14 @@ class Developed(
     /** The series' merge failed: this is its reference frame developed alone. */
     var fallback: Boolean = false
         internal set
+
+    /** The phone's own photo gave the colors and the light (D39); false when there was none or it couldn't be matched to ours. */
+    var guided: Boolean = false
+        internal set
+
+    /** Our own development before the phone's colors (8 bits, as [rgba]), when it was asked for (the diagnostics' comparison). */
+    var unguided: ByteBuffer? = null
+        internal set
 }
 
 /**
@@ -131,6 +139,8 @@ class Developer(private val cache: File? = null) : AutoCloseable {
             val layer = synchronized(metas) { if (metas.size >= capacity || raws.closed) return false else metas.size }
             require(rowStride >= width * 2 && rowStride % 2 == 0) { "row stride $rowStride" }
             onUploader {
+                // An error left by an earlier step of this context isn't this frame's (cleared, not blamed on it)
+                uploads.error()
                 uploads.uploadLayer(raws, layer, GLES30.GL_RED_INTEGER, GLES30.GL_UNSIGNED_SHORT, samples, alignment = 2, rowLength = rowStride / 2)
                 // A series is merged: its frame's pyramid now, while the next frame is still on its way
                 if (pyramidsNow) {
@@ -165,8 +175,12 @@ class Developer(private val cache: File? = null) : AutoCloseable {
      * [series] (one frame, or a series of the same size and exposure) developed with [look]: a series is merged first (the sharpest of its first three the
      * reference, whose metadata the development takes). [progress] hears each step's name and the GPU memory the development holds as it starts (on the
      * GPU's thread). A series whose merge fails is developed again from its reference frame alone ([Developed.fallback]). The series is closed by it.
+     * [guide]: the phone's own photo of the moment, whose colors and light the picture takes (D39), asked for (on the GPU's thread, which may wait for
+     * it) only once the picture is finished; [keepUnguided] keeps our own development too.
      */
-    fun develop(series: Series, look: Look = Look(), progress: (step: String, gpuBytes: Long) -> Unit = { _, _ -> }): Developed = try {
+    fun develop(
+        series: Series, look: Look = Look(), progress: (step: String, gpuBytes: Long) -> Unit = { _, _ -> }, guide: (() -> GuideImage?)? = null, keepUnguided: Boolean = false,
+    ): Developed = try {
         executor.submit(Callable {
             val metas = synchronized(series.metas) { series.metas.toList() }
             // Every frame's pyramid, or none (the merge builds them itself then)
@@ -175,7 +189,7 @@ class Developer(private val cache: File? = null) : AutoCloseable {
             if (pyramids == null) taken.flatten().forEach { it.close() }
             try {
                 require(metas.isNotEmpty()) { "no frames" }
-                val pass = Pass(gpu, series.raws, metas, series.width, series.height, look, progress, pyramids = pyramids, otherBytes = { uploads.liveBytes })
+                val pass = Pass(gpu, series.raws, metas, series.width, series.height, look, progress, pyramids = pyramids, otherBytes = { uploads.liveBytes }, guide = guide, keepUnguided = keepUnguided)
                 try {
                     // A GL error (out of memory most likely) leaves a broken picture without an exception: a failure as any other
                     pass.run().also { check(it.stats["glError"] == 0.0) { "GL error 0x${Integer.toHexString(it.stats["glError"]?.toInt() ?: 0)}" } }
@@ -186,7 +200,7 @@ class Developer(private val cache: File? = null) : AutoCloseable {
                     if (metas.size == 1 || series.raws.closed) throw e
                     val layer = pass.reference ?: 0
                     try {
-                        Pass(gpu, series.raws, listOf(metas[layer]), series.width, series.height, look, progress, layer = layer).run().also {
+                        Pass(gpu, series.raws, listOf(metas[layer]), series.width, series.height, look, progress, layer = layer, guide = guide, keepUnguided = keepUnguided).run().also {
                             check(it.stats["glError"] == 0.0) { "GL error 0x${Integer.toHexString(it.stats["glError"]?.toInt() ?: 0)}" }
                             it.fallback = true
                         }
@@ -233,7 +247,9 @@ class Developer(private val cache: File? = null) : AutoCloseable {
     }
 
     /** [frames] (one, or a series of the same size) uploaded and developed: the computer comparison's way in (packed rows). */
-    fun develop(frames: List<RawFrame>, look: Look = Look(), progress: (step: String, gpuBytes: Long) -> Unit = { _, _ -> }): Developed {
+    fun develop(
+        frames: List<RawFrame>, look: Look = Look(), progress: (step: String, gpuBytes: Long) -> Unit = { _, _ -> }, guide: (() -> GuideImage?)? = null, keepUnguided: Boolean = false,
+    ): Developed {
         require(frames.isNotEmpty() && frames.size <= 8) { "1 to 8 frames" }
         require(frames.all { it.width == frames[0].width && it.height == frames[0].height }) { "frames of different sizes" }
         val series = series(frames.size, frames[0].width, frames[0].height)
@@ -247,7 +263,7 @@ class Developer(private val cache: File? = null) : AutoCloseable {
             series.close()
             throw e
         }
-        return develop(series, look, progress)
+        return develop(series, look, progress, guide, keepUnguided)
     }
 
     private fun <T> onUploader(block: () -> T): T = try {
@@ -286,6 +302,8 @@ private class Pass(
     private val pyramids: List<List<Texture>>? = null,
     /** The GPU memory the upload's context holds meanwhile (the next series' frames and pyramids), for the peak. */
     private val otherBytes: () -> Long = { 0L },
+    private val guide: (() -> GuideImage?)? = null,
+    private val keepUnguided: Boolean = false,
 ) {
     private val times = LinkedHashMap<String, Double>()
     private val stats = LinkedHashMap<String, Double>()
@@ -300,6 +318,8 @@ private class Pass(
 
     private var peakBytes = 0L
     private var report: MergeReport? = null
+    private var usedTiles: FloatArray? = null
+    private var tileGrid = 0 to 0
 
     private inline fun <T> timed(name: String, block: () -> T): T {
         mark(name.removeSuffix("Ms"))
@@ -321,6 +341,8 @@ private class Pass(
             this.report = report
             stats["reference"] = merged.reference.toDouble()
             stats["otherFramesUsed"] = merged.used
+            usedTiles = merged.usedTiles
+            tileGrid = merged.tiles
             raws.close()
             timed("unplaneMs") { unplane(merged.parities, merged.tiles) }
         }
@@ -354,19 +376,46 @@ private class Pass(
             curve.use { c ->
                 val d = gpu.texture(cw, ch, GLES30.GL_RGBA16F)
                 val n = gpu.texture(cw, ch, GLES30.GL_R32F)
+                val averaged = averagedFrames()
                 rgb.use {
-                    gpu.run(Shaders.TONE_OUT, cw, ch, samplers = listOf(it, c), images = listOf(d, n)) {
-                        float("gain", short.toFloat())
-                        float("noiseS", meta.noiseS.toFloat())
-                        float("noiseO", meta.noiseO.toFloat())
-                        float("frames", frames.toFloat())
-                        ints("size", cw, ch)
+                    averaged.use { a ->
+                        gpu.run(Shaders.TONE_OUT, cw, ch, samplers = listOf(it, c, a), images = listOf(d, n)) {
+                            float("gain", short.toFloat())
+                            float("noiseS", meta.noiseS.toFloat())
+                            float("noiseO", meta.noiseO.toFloat())
+                            float("frames", frames.toFloat())
+                            int("perTile", if (a.width > 1 || a.height > 1) 1 else 0)
+                            ints("tiles", a.width, a.height)
+                            ints("size", cw, ch)
+                        }
                     }
                 }
                 d to n
             }
         }
-        val finished = timed("finishMs") { finish(display, noise) }
+        var unguided: ByteBuffer? = null
+        var guided = false
+        val developed = timed("finishMs") { finish(display, noise) }
+        val photo = guide?.let { timed("guideWaitMs") { it() } }
+        val finished = if (photo == null) developed else timed("guideMs") {
+            if (keepUnguided) unguided = toBytes(developed)
+            // The mapping is an extra: when it fails (its fit throws, the GL reports an error of its own) the picture stays our own development;
+            // an error from before it stays the development's
+            val earlier = gpu.error()
+            val mapped = runCatching { applyGuide(developed, photo) }.onFailure { stats["guideFailed"] = 1.0 }.getOrNull()
+            val own = gpu.error()
+            if (earlier != GLES30.GL_NO_ERROR) gpu.restoreError(earlier)
+            if (mapped != null && own != GLES30.GL_NO_ERROR) {
+                stats["guideGlError"] = own.toDouble()
+                mapped.close()
+                developed
+            } else {
+                mapped?.also {
+                    guided = true
+                    developed.close()
+                } ?: developed
+            }
+        }
         val (bytes, gainMap) = timed("outputMs") {
             finished.use { f ->
                 val out = gpu.texture(cw, ch, GLES30.GL_RGBA8)
@@ -380,7 +429,103 @@ private class Pass(
         mark("end")
         stats["glError"] = gpu.error().toDouble()
         stats["gpuPeakMB"] = peakBytes / 1e6
-        return Developed(cw, ch, bytes, gainMap, stats, times, report, profile)
+        return Developed(cw, ch, bytes, gainMap, stats, times, report, profile).also {
+            it.guided = guided
+            it.unguided = unguided
+        }
+    }
+
+    /** A finished picture as 8 bits per channel (the diagnostics' copy). */
+    private fun toBytes(f: Texture): ByteBuffer {
+        val out = gpu.texture(f.width, f.height, GLES30.GL_RGBA8)
+        return out.use {
+            gpu.run(Shaders.TO_BYTES, f.width, f.height, samplers = listOf(f), images = listOf(it)) { ints("size", f.width, f.height) }
+            gpu.readRgba8(it)
+        }
+    }
+
+    /**
+     * D39 A: the phone's own photo gives our finished picture its colors and light ([Guided] fits on the small copies, [Shaders.GUIDE_APPLY] at full
+     * size); null when the photo can't be matched to ours (the picture stays our own development).
+     */
+    private fun applyGuide(finished: Texture, guide: GuideImage): Texture? {
+        val w = finished.width
+        val h = finished.height
+        mark("guide: small copy")
+        val small = downMean(finished, 8, luminance = false)
+        val sw = small.width
+        val sh = small.height
+        val values = small.use { gpu.read(it, 3) }
+        mark("guide: fit")
+        val fit = Guided.fit(values, sw, sh, w, h, guide) ?: return null
+        stats["guideScale"] = fit.scale
+        stats["guideScore"] = fit.score
+        mark("guide: apply")
+        val lutTexture = gpu.texture(Guided.LUT * Guided.LUT, Guided.LUT, GLES30.GL_RGBA32F).also { t ->
+            val data = ByteBuffer.allocateDirect(fit.lut.size / 3 * 16).order(ByteOrder.nativeOrder()).asFloatBuffer()
+            for (i in 0 until fit.lut.size / 3) data.put(fit.lut[i * 3]).put(fit.lut[i * 3 + 1]).put(fit.lut[i * 3 + 2]).put(0f)
+            gpu.upload(t, GLES30.GL_RGBA, GLES30.GL_FLOAT, data)
+        }
+        val lightTexture = gpu.texture(fit.gx * Guided.BINS, fit.gy, GLES30.GL_RGBA32F).also { t ->
+            val data = ByteBuffer.allocateDirect(fit.light.size / 2 * 16).order(ByteOrder.nativeOrder()).asFloatBuffer()
+            for (i in 0 until fit.light.size / 2) data.put(fit.light[i * 2]).put(fit.light[i * 2 + 1]).put(0f).put(0f)
+            gpu.upload(t, GLES30.GL_RGBA, GLES30.GL_FLOAT, data)
+        }
+        val sureTexture = gpu.texture(fit.width, fit.height, GLES30.GL_R32F).also { t ->
+            gpu.upload(t, GLES30.GL_RED, GLES30.GL_FLOAT, ByteBuffer.allocateDirect(fit.sure.size * 4).order(ByteOrder.nativeOrder()).asFloatBuffer().put(fit.sure))
+        }
+        // Our picture's base and detail: the guided filter of its lightness (radius 6, eps 1e-3)
+        val moments = gpu.texture(w, h, GLES30.GL_RGBA32F)
+        gpu.run(Shaders.GUIDE_MOMENTS, w, h, samplers = listOf(finished), images = listOf(moments)) { ints("size", w, h) }
+        val means = moments.use { box(it, Guided.DETAIL_RADIUS, GLES30.GL_RGBA32F) }
+        val coefficients = gpu.texture(w, h, GLES30.GL_RGBA16F)
+        means.use {
+            gpu.run(Shaders.GUIDED_SELF, w, h, samplers = listOf(it), images = listOf(coefficients)) {
+                float("eps", Guided.DETAIL_EPS)
+                ints("size", w, h)
+            }
+        }
+        val boxed = coefficients.use { box(it, Guided.DETAIL_RADIUS, GLES30.GL_RGBA16F) }
+        // Full floats as the finishing's last step: half floats moved bright values by an 8-bit level against the prototype
+        val out = gpu.texture(w, h, GLES30.GL_RGBA32F)
+        boxed.use { b ->
+            lutTexture.use { l ->
+                lightTexture.use { g ->
+                    sureTexture.use { s ->
+                        gpu.run(Shaders.GUIDE_APPLY, w, h, samplers = listOf(finished, b, l, g, s), images = listOf(out)) {
+                            ints("size", w, h)
+                            ints("sureSize", fit.width, fit.height)
+                            ints("grid", fit.gy, fit.gx, Guided.BINS)
+                            int("lutSize", Guided.LUT)
+                            vec4s("safe", FloatArray(12) { i -> fit.safe[(i % 4) * 3 + i / 4].toFloat() })
+                        }
+                    }
+                }
+            }
+        }
+        return out
+    }
+
+    /**
+     * How many frames' worth of noise averaging each merge tile really got (the prototype's `effective_frames`: the merge's per-tile use of the other
+     * frames, its weights taken as one average per tile), smoothed (Gaussian σ 1 tile): near a sharp edge the merge may keep the reference, and its
+     * noise is a single frame's there. A 1 × 1 texture when there is no merge.
+     */
+    private fun averagedFrames(): Texture {
+        val used = usedTiles
+        val (tx, ty) = tileGrid
+        if (used == null || frames <= 1 || tx * ty != used.size) return gpu.texture(1, 1, GLES30.GL_R32F)
+        val others = frames - 1
+        val perTile = FloatArray(used.size) { i ->
+            val u = used[i]
+            val factor = ((1 + others * (1 - u)) * (1 + others * (1 - u)) + others * u * u) / (frames.toFloat() * frames)
+            1f / maxOf(factor, 1f / frames)
+        }
+        val blurred = Stats.blur(perTile, tx, ty, 1.0)
+        val out = gpu.texture(tx, ty, GLES30.GL_R32F)
+        val data = ByteBuffer.allocateDirect(blurred.size * 4).order(ByteOrder.nativeOrder()).asFloatBuffer().put(blurred)
+        gpu.upload(out, GLES30.GL_RED, GLES30.GL_FLOAT, data, alignment = 4)
+        return out
     }
 
     /** The Ultra HDR gain map of the finished SDR picture (a quarter of its size, one byte per pixel). */
@@ -487,13 +632,43 @@ private class Pass(
                 ints("size", width, height)
             }
         }
-        // Half floats: a relative step of 1/2048 at every level (down to 6e-8 absolute), far finer than the sensor's noise
+        // RCD (D40 A): directions, green, red and blue at each other's pixels, then at the green ones with the color matrix. Half floats for the
+        // result: a relative step of 1/2048 at every level (down to 6e-8 absolute), far finer than the sensor's noise
         val rgb = gpu.texture(width, height, GLES30.GL_RGBA16F)
-        mosaic.use {
-            gpu.run(Shaders.DEMOSAIC, width, height, samplers = listOf(it), images = listOf(rgb)) {
-                ints("cfa", *meta.cfa)
-                mat3("matrix", FloatArray(9) { i -> matrix[i].toFloat() })
-                ints("size", width, height)
+        mosaic.use { m ->
+            val stats = gpu.texture(width, height, GLES30.GL_RGBA32F)
+            val lowPass = gpu.texture(width, height, GLES30.GL_R32F)
+            gpu.run(Shaders.RCD_STATS, width, height, samplers = listOf(m), images = listOf(stats, lowPass)) { ints("size", width, height) }
+            val verticalHorizontal = gpu.texture(width, height, GLES30.GL_R32F)
+            val diagonal = gpu.texture(width, height, GLES30.GL_R32F)
+            stats.use { gpu.run(Shaders.RCD_DIRECTIONS, width, height, samplers = listOf(it), images = listOf(verticalHorizontal, diagonal)) { ints("size", width, height) } }
+            verticalHorizontal.use { vh ->
+                val green = gpu.texture(width, height, GLES30.GL_R32F)
+                lowPass.use {
+                    gpu.run(Shaders.RCD_GREEN, width, height, samplers = listOf(m, it, vh), images = listOf(green)) {
+                        ints("cfa", *meta.cfa)
+                        ints("size", width, height)
+                    }
+                }
+                green.use { g ->
+                    val red = gpu.texture(width, height, GLES30.GL_R32F)
+                    val blue = gpu.texture(width, height, GLES30.GL_R32F)
+                    diagonal.use { d ->
+                        gpu.run(Shaders.RCD_RED_BLUE, width, height, samplers = listOf(m, g, d), images = listOf(red, blue)) {
+                            ints("cfa", *meta.cfa)
+                            ints("size", width, height)
+                        }
+                    }
+                    red.use { r ->
+                        blue.use { b ->
+                            gpu.run(Shaders.RCD_FINISH, width, height, samplers = listOf(m, g, r, b, vh), images = listOf(rgb)) {
+                                ints("cfa", *meta.cfa)
+                                mat3("matrix", FloatArray(9) { i -> matrix[i].toFloat() })
+                                ints("size", width, height)
+                            }
+                        }
+                    }
+                }
             }
         }
         return rgb

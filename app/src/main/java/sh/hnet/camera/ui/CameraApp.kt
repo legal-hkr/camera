@@ -173,7 +173,7 @@ fun CameraApp(launch: Launch) {
                 entry<Screen.SettingsVideo> { VideoSettingsScreen(onBack = back) }
                 entry<Screen.SettingsControls> { ControlsSettingsScreen(onBack = back) }
                 entry<Screen.SettingsBackup> { BackupScreen(onBack = back, snackbars = snackbars, messageScope = messages) }
-                entry<Screen.SettingsLicenses> { LicensesScreen(onBack = back) }
+                entry<Screen.SettingsLicenses> { LicensesScreen(onBack = back, onOpenGpl = { stack.add(Screen.SettingsLicense) }) }
                 entry<Screen.SettingsLanguage> { LanguageScreen(onBack = back) }
                 entry<Screen.SettingsReset> { ResetScreen(onBack = back) }
                 entry<Screen.SettingsWhatsNew> { WhatsNewScreen(onBack = back) }

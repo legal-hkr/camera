@@ -12,7 +12,11 @@ internal class Merge(private val gpu: Gpu, private val frames: List<FrameMeta>, 
      * The merged series: [parities] (four padded images, one per tile parity, the four positions' planes in their channels – [Shaders.UNPLANE] adds
      * them), the reference's index, how much of the other frames the tiles used, each other frame's shifts.
      */
-    class Result(val parities: List<Texture>, val reference: Int, val used: Double, val shifts: List<IntArray>, val tiles: Pair<Int, Int>, val sharpness: List<Double>)
+    class Result(
+        val parities: List<Texture>, val reference: Int, val used: Double, val shifts: List<IntArray>, val tiles: Pair<Int, Int>, val sharpness: List<Double>,
+        /** How much each tile used the other frames (row by row): the development's noise map. */
+        val usedTiles: FloatArray,
+    )
 
     private class Level(val factor: Int, val tile: Int, val stride: Int, val radius: Int, val l2: Boolean)
 
@@ -48,8 +52,8 @@ internal class Merge(private val gpu: Gpu, private val frames: List<FrameMeta>, 
                 val per = tilesX * tilesY * 2
                 val read = others.indices.map { a -> IntArray(per) { values[a * per + it].toInt() } }
                 mark("merge: frequency domain")
-                val (parities, used) = merge(raws, shifts, reference, others, tilesX, tilesY)
-                return Result(parities, reference, used, read, tilesX to tilesY, sharpness)
+                val (parities, usedTiles) = merge(raws, shifts, reference, others, tilesX, tilesY)
+                return Result(parities, reference, usedTiles.average(), read, tilesX to tilesY, sharpness, usedTiles)
             } finally {
                 shifts.close()
             }
@@ -111,7 +115,7 @@ internal class Merge(private val gpu: Gpu, private val frames: List<FrameMeta>, 
         }
     }
 
-    private fun merge(raws: Texture, shifts: Texture, reference: Int, others: List<Int>, tilesX: Int, tilesY: Int): Pair<List<Texture>, Double> {
+    private fun merge(raws: Texture, shifts: Texture, reference: Int, others: List<Int>, tilesX: Int, tilesY: Int): Pair<List<Texture>, FloatArray> {
         val parities = ArrayList<Texture>()
         val used = gpu.texture(tilesX, tilesY, GLES30.GL_R32F)
         try {
@@ -137,7 +141,7 @@ internal class Merge(private val gpu: Gpu, private val frames: List<FrameMeta>, 
                     float("spatial", SPATIAL)
                 }
             }
-            return parities to gpu.read(used, 1).average()
+            return parities to gpu.read(used, 1)
         } catch (e: Throwable) {
             parities.forEach { it.close() }
             throw e

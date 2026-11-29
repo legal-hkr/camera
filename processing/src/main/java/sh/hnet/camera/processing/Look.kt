@@ -56,12 +56,15 @@ data class Look(
     val blackPercentile: Float = 1f,
     /** The black point taken off fully at black and less toward white, by (1 − v)^[blackSoft] (0: every level shifted – the snow's mid-tones went dark). */
     val blackSoft: Float = 2f,
-    /** The S curve's strength. */
-    val contrast: Float = 0.5f,
+    /** The S curve's strength (0.25 since D43 A: 0.5 deepened a lamp's shadows, damp on walls and wood grain against the phone's own photos). */
+    val contrast: Float = 0.25f,
     /** Lift of the mid-tones (v(1 − v)²: most around a third of the range, none at black and white). */
     val midtones: Float = 0.5f,
-    /** Local contrast in the bright parts only (from [clarityLow] over 0.2 up), its base a guided filter of [clarityRadius] ‰ of the longer side. */
-    val clarity: Float = 1f,
+    /**
+     * Local contrast in the bright parts only (from [clarityLow] over 0.2 up), its base a guided filter of [clarityRadius] ‰ of the longer side. Off
+     * since D43 A: at 1 it doubled a lamp's shadows and damp on bright walls; the phone's photo gives that scale since D39.
+     */
+    val clarity: Float = 0f,
     val clarityLow: Float = 0.5f,
     val clarityRadius: Float = 20f,
     val clarityEdge: Float = 0.01f,

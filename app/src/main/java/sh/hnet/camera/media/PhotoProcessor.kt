@@ -3,6 +3,7 @@ package sh.hnet.camera.media
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Gainmap
 import android.graphics.Matrix
 import android.os.BatteryManager
@@ -20,6 +21,9 @@ import java.time.format.DateTimeFormatter
 import java.util.Locale
 import kotlin.math.pow
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -33,6 +37,7 @@ import sh.hnet.camera.capabilities.model.PixelSize
 import sh.hnet.camera.processing.Developed
 import sh.hnet.camera.processing.Developer
 import sh.hnet.camera.processing.FrameMeta
+import sh.hnet.camera.processing.GuideImage
 import sh.hnet.camera.processing.Look
 
 /**
@@ -94,10 +99,21 @@ class PhotoProcessor(private val context: Context) {
             series != null
         }
 
+        @Volatile
+        override var refusal: String? = null
+            private set
+
         override suspend fun add(samples: ByteBuffer, rowStride: Int, meta: FrameMeta): Boolean {
-            val into = series ?: return false
+            refusal = null
+            val into = series ?: return false.also { refusal = "no series" }
             return withContext(Dispatchers.IO) {
-                runCatching { into.add(samples, rowStride, meta) }.onFailure { Log.w(TAG, "Frame not uploaded: ${it.javaClass.simpleName}") }.getOrDefault(false)
+                runCatching { into.add(samples, rowStride, meta) }
+                    .onFailure {
+                        Log.w(TAG, "Frame not uploaded: ${it.javaClass.simpleName}: ${it.message}")
+                        refusal = "${it.javaClass.simpleName}: ${it.message}"
+                    }
+                    .getOrDefault(false)
+                    .also { taken -> if (!taken && refusal == null) refusal = "series full or closed" }
             }
         }
 
@@ -111,12 +127,22 @@ class PhotoProcessor(private val context: Context) {
             try {
                 val gpu = developer() ?: return@withContext null
                 val done = HashSet<String>()
-                val developed = gpu.develop(into, Look()) { step, _ ->
+                // The camera's own photo (D39) decoded meanwhile, waited for only once the picture is finished
+                val photo = taken.guide?.let { pending -> async(Dispatchers.Default) { pending.await()?.let { guideOf(it, taken.zoom) } } }
+                var photoCame = false
+                val guide = photo?.let { { runBlocking { withTimeoutOrNull(GUIDE_DECODE_MS) { it.await() } }.also { image -> photoCame = image != null } } }
+                val developed = gpu.develop(into, Look(), { step, _ ->
                     val name = step.substringBefore(':')
                     if (done.add(name)) progress((STEPS[name] ?: return@develop) * DEVELOPING)
-                }
+                }, guide)
                 if (developed.fallback) Log.w(TAG, "Series developed from its reference frame alone")
-                note = "own ${into.frames}/${into.capacity}" + (if (developed.fallback) ", reference only" else "") + ", ${(developed.timesMs.values.sum() / 100).toInt() / 10.0} s"
+                val colors = when {
+                    developed.guided -> "phone's colors"
+                    photo == null -> "no phone photo"
+                    photoCame -> "phone photo not matched"
+                    else -> "phone photo missing"
+                }
+                note = "own ${into.frames}/${into.capacity}" + (if (developed.fallback) ", reference only" else "") + ", $colors, ${(developed.timesMs.values.sum() / 100).toInt() / 10.0} s"
                 progress(DEVELOPING)
                 val (bytes, size) = encode(developed, taken, orientation, mirror)
                 progress(1f)
@@ -181,6 +207,24 @@ class PhotoProcessor(private val context: Context) {
             Log.w(TAG, "No GPU processing: ${it.javaClass.simpleName}")
         }.getOrNull()?.also { developer = it }
     }
+
+    /**
+     * The camera's own JPEG as the development's [GuideImage]: a quarter of its size (the decoder's own subsampling), its values as stored (no conversion
+     * to another color space: the prototype compared them so), lying as stored (the camera was asked for no turn).
+     */
+    private fun guideOf(jpeg: ByteArray, zoom: Double): GuideImage? = runCatching {
+        val options = BitmapFactory.Options().apply { inSampleSize = GUIDE_SUBSAMPLE }
+        val bitmap = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size, options) ?: return null
+        try {
+            val w = bitmap.width
+            val h = bitmap.height
+            // The bytes as decoded (getPixels would convert a Display P3 photo to sRGB)
+            val bytes = ByteBuffer.allocate(bitmap.byteCount).also { bitmap.copyPixelsToBuffer(it) }.array()
+            GuideImage.fromRgba(bytes, w, h, zoom, GUIDE_SUBSAMPLE)
+        } finally {
+            bitmap.recycle()
+        }
+    }.onFailure { Log.w(TAG, "Camera's photo not decoded: ${it.javaClass.simpleName}") }.getOrNull()
 
     /**
      * The developed picture cut to the photo's framing (the lens' crop or the zoom, then the aspect – as the DNG's crop is, [DngCrop.framing]) and mirrored
@@ -279,6 +323,10 @@ class PhotoProcessor(private val context: Context) {
         /** Series at once (LOGIKA §38.1 p. 10): the frames of each wait on the GPU (about 200 MB). */
         const val MAX_QUEUED = 3
 
+        /** The camera's own photo for the colors (D39) at a quarter of its size, and how long its decoding may still be waited for. */
+        const val GUIDE_SUBSAMPLE = 4
+        const val GUIDE_DECODE_MS = 3_000L
+
         /** The battery's level at or below which photos stay the camera's own (unless charging). */
         const val LOW_BATTERY = 10
         const val EPSILON = 1f / 2048
@@ -289,7 +337,7 @@ class PhotoProcessor(private val context: Context) {
         /** Where each step of the development starts, as a share of it (from the steps' times on the Pixel 9 Pro). */
         val STEPS = mapOf(
             "merge" to 0.02f, "unplane" to 0.33f, "normalize" to 0.33f, "cells" to 0.34f, "neutral" to 0.36f, "demosaic" to 0.37f, "warp" to 0.39f,
-            "exposure" to 0.40f, "fusion" to 0.42f, "curve" to 0.46f, "tone" to 0.64f, "finish" to 0.66f, "output" to 0.95f,
+            "exposure" to 0.40f, "fusion" to 0.42f, "curve" to 0.46f, "tone" to 0.64f, "finish" to 0.66f, "guide" to 0.88f, "output" to 0.95f,
         )
     }
 }

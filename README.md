@@ -90,4 +90,5 @@ Development happens on [git.hnet.sh](https://git.hnet.sh/hkr/camera). The [GitHu
 ## Acknowledgments
 
 - QR codes are read with [zxing-cpp](https://github.com/zxing-cpp/zxing-cpp), available under the [Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0)
+- Photo processing demosaics with Ratio Corrected Demosaicing (RCD) by Luis Sanz Rodríguez and Ingo Weyrich, ported from [RawTherapee](https://github.com/RawTherapee/RawTherapee)’s `rtengine/rcd_demosaic.cc`, available under the [GPL-3.0](https://www.gnu.org/licenses/gpl-3.0.en.html)
 - [Claude](https://claude.ai) by Anthropic – AI assistant that provided valuable support during the development process, helping with code implementation, architecture decisions, and documentation

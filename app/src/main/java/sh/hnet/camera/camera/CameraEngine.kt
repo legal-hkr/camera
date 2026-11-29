@@ -242,6 +242,9 @@ interface SeriesSink {
 
     /** One frame: its 16-bit samples (valid only until this returns), [rowStride] bytes from one row to the next, its metadata; false when it didn't get it. */
     suspend fun add(samples: ByteBuffer, rowStride: Int, meta: FrameMeta): Boolean
+
+    /** Why the last frame refused by [add] wasn't taken (the tests' EXIF note, D35). */
+    val refusal: String? get() = null
 }
 
 /**
@@ -261,6 +264,11 @@ class SeriesTaken(
     val aperture: Float?,
     val focalLength: Float?,
     val focalLength35: Int?,
+    /**
+     * The camera's own photo of the moment (its JPEG, lying as the sensor does: no turn asked), whose colors and light the development takes (D39); null
+     * when it wasn't asked for, completed with null when it didn't come.
+     */
+    val guide: Deferred<ByteArray?>? = null,
 )
 
 /**
@@ -377,6 +385,8 @@ class CameraEngine(context: Context) {
     private var lockJob: Job? = null
     /** A still being taken: the session isn't closed under it (leaving right after the shutter still saves the photo). */
     private var capture: CompletableDeferred<Unit>? = null
+    /** The camera's own photo for a series' colors (D39) still being made: the next shot and the session's close wait for it (it shares the still's reader). */
+    private var guiding: Job? = null
     /** How long the still in flight may take, fixed when it was asked for (Pro's time may change meanwhile). */
     private var captureTimeoutMs = STILL_TIMEOUT_MS
     /** The exposure has settled on the last frame (converged, or decided it needs the flash). */
@@ -666,6 +676,9 @@ class CameraEngine(context: Context) {
         // A session being built (a mode, a setting, the end of a countdown that put it off) is waited for, not taken as none; before the still is counted
         // as in flight, which the session's close would wait for
         awaitSession()
+        // The previous series' own photo from the camera comes first (one reader for both: this shot would drop it, or take it for its own); before the
+        // checks below, which the wait could make stale
+        awaitGuide()
         // Not during a burst (the two would take each other's stills), nor on a session about to go
         if (bursting != null || !sessionSettled()) return@withContext null
         val done = CompletableDeferred<Unit>()
@@ -737,7 +750,12 @@ class CameraEngine(context: Context) {
                 metered -> "flash"
                 else -> null
             }
-            if (notSeries == null && seriesOut != null) shootSeries(seriesOut, session, device, request, deviceRotation, series, { notSeries = it }, onShutter)?.let { return it }
+            if (notSeries == null && seriesOut != null) {
+                shootSeries(seriesOut, session, device, request, deviceRotation, series, { notSeries = it }, onShutter)?.let { return it }
+                // No series after all: the camera's own photo is taken next from the same reader, which the series' own still mustn't take from it
+                guiding?.cancel()
+                guiding = null
+            }
         }
         val rawOut = rawOutput?.takeIf { request.raw && !video && lensMatches }
         val rawOtherLens = rawOutput != null && request.raw && !video && rawOut == null
@@ -947,8 +965,11 @@ class CameraEngine(context: Context) {
         var startedAt = 0L
         val started = CompletableDeferred<Unit>()
         val realtime = request.camera.sensorRealtime
+        // The camera's own photo of the moment first (from its buffer: no wait), the series right after it
+        val guide = still?.let { guideStill(it, session, device, request) }
         out.drain()
         val takenAt = System.currentTimeMillis()
+        val seriesFrom = SystemClock.uptimeMillis()
         session.captureBurst(requests, object : CameraCaptureSession.CaptureCallback() {
             override fun onCaptureStarted(session: CameraCaptureSession, request: CaptureRequest, timestamp: Long, frameNumber: Long) {
                 if (request.tag != SERIES_TAG || startedAt != 0L) return
@@ -990,6 +1011,12 @@ class CameraEngine(context: Context) {
         }
         var delivered = 0
         var skipped = 0
+        // Why frames were left out (the tests' EXIF note, D35): no result, a result the development can't describe, refused by the sink
+        val why = LinkedHashMap<String, Int>()
+        fun skip(reason: String) {
+            skipped++
+            why[reason] = (why[reason] ?: 0) + 1
+        }
         var reference: CaptureResult? = null
         val frameWaitMs = FRAME_WAIT_MS + time / 1_000_000 * (if (hlg) 2 else 1)
         withTimeoutOrNull(SERIES_SLACK_MS + time / 1_000_000 * SERIES_FRAMES * (if (hlg) 2 else 1)) {
@@ -1001,10 +1028,14 @@ class CameraEngine(context: Context) {
                     // An earlier shot's, left in the reader
                     if (startedAt == 0L || it.timestamp < startedAt) return@use
                     val result = resultOf(it.timestamp)
-                    val meta = result?.let { r -> FrameMeta.from(chars, r, it.width, it.height, exifOrientation(orientation)) }
+                    if (result == null) {
+                        skip("no result")
+                        return@use
+                    }
                     // Without its result (or one it can't be described by) the frame is left out
+                    val meta = FrameMeta.from(chars, result, it.width, it.height, exifOrientation(orientation))
                     if (meta == null) {
-                        skipped++
+                        skip("not described")
                         return@use
                     }
                     val (samples, rowStride) = it.plane()
@@ -1013,7 +1044,7 @@ class CameraEngine(context: Context) {
                         delivered++
                         if (reference == null) reference = result
                     } else {
-                        skipped++
+                        skip("not taken" + (sink.refusal?.let { r -> " ($r)" } ?: ""))
                     }
                 }
             }
@@ -1021,7 +1052,8 @@ class CameraEngine(context: Context) {
         val first = reference
         if (delivered == 0 || first == null) {
             Log.w(TAG, "No frame of the series came")
-            return missed("no frames (skipped $skipped, lost ${lost.size})")
+            val reasons = why.entries.joinToString(", ") { (reason, count) -> "$count $reason" }
+            return missed("no frames (skipped $skipped${if (reasons.isEmpty()) "" else ": $reasons"}, lost ${lost.size}, ${SystemClock.uptimeMillis() - seriesFrom} ms)")
         }
         val rawZoom = shotZoom / (lens?.let { l -> request.camera.zoom.stops.firstOrNull { it.lens == l }?.optical } ?: 1.0)
         val focal = first.get(CaptureResult.LENS_FOCAL_LENGTH)
@@ -1030,6 +1062,7 @@ class CameraEngine(context: Context) {
         val taken = SeriesTaken(
             delivered, request.ultraHdr, rawZoom, request.pictureAspect.ratio.let { maxOf(it, 1 / it) }, cropShare(chars, first),
             first.get(CaptureResult.SENSOR_EXPOSURE_TIME), first.get(CaptureResult.SENSOR_SENSITIVITY), first.get(CaptureResult.LENS_APERTURE), focal, focal35,
+            guide,
         )
         return CapturedPhoto(ByteArray(0), format, null, takenAt, if (startedAt != 0L) startedAt else first.get(CaptureResult.SENSOR_TIMESTAMP) ?: 0L, motion, orientation, series = taken)
     }
@@ -1172,6 +1205,7 @@ class CameraEngine(context: Context) {
      */
     suspend fun startBurst(deviceRotation: Int, location: Location?): BurstShot? = withContext(dispatcher) {
         awaitSession()
+        awaitGuide()
         if (session == null || bursting != null || capture != null || !sessionSettled()) return@withContext null
         // Stills from before the burst (a single photo's late one) are older than the newest frame seen
         val after = latestFrameNs
@@ -1352,12 +1386,86 @@ class CameraEngine(context: Context) {
         }
     }
 
+    /** The camera's own photo for the last series' colors, while it is being made (at most [GUIDE_WAIT_MS]). */
+    private suspend fun awaitGuide() {
+        guiding?.let { withTimeoutOrNull(GUIDE_WAIT_MS) { it.join() } }
+        guiding = null
+    }
+
+    /**
+     * D39 A: the camera's own photo of the moment, for the series' colors and light – from its buffer of frames where it has one (the frames just before
+     * the press: no wait for the series), else the next frame; only the still's reader, no turn (it lies as the series' raw frames do), no flash. Its
+     * image is collected in the background ([guiding]); the deferred gets its JPEG, or null when it didn't come.
+     */
+    private fun guideStill(output: StillOutput, session: CameraCaptureSession, device: CameraDevice, request: CameraRequest): Deferred<ByteArray?>? {
+        val builder = runCatching { device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE) }.getOrNull() ?: return null
+        builder.addTarget(output.reader.surface)
+        applyControls(builder, request, still = true)
+        // No flash: the automatic flash's AE mode would fire it whatever FLASH_MODE says (a series is never taken with the flash)
+        builder.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON)
+        if (request.camera.flash) builder.set(CaptureRequest.FLASH_MODE, CameraMetadata.FLASH_MODE_OFF)
+        if (request.camera.zsl) builder.set(CaptureRequest.CONTROL_ENABLE_ZSL, true)
+        builder.set(CaptureRequest.JPEG_ORIENTATION, 0)
+        builder.set(CaptureRequest.JPEG_QUALITY, GUIDE_JPEG_QUALITY)
+        builder.setTag(GUIDE_TAG)
+        output.drain()
+        val bytes = CompletableDeferred<ByteArray?>()
+        val started = CompletableDeferred<Long?>()
+        // Its image won't come (after the start word too: a failed capture, a lost buffer, an aborted sequence)
+        val lost = CompletableDeferred<Unit>()
+        val submitted = runCatching {
+            session.capture(builder.build(), object : CameraCaptureSession.CaptureCallback() {
+                override fun onCaptureStarted(session: CameraCaptureSession, request: CaptureRequest, timestamp: Long, frameNumber: Long) {
+                    started.complete(timestamp)
+                }
+
+                override fun onCaptureFailed(session: CameraCaptureSession, request: CaptureRequest, failure: CaptureFailure) {
+                    if (!failure.wasImageCaptured()) {
+                        started.complete(null)
+                        lost.complete(Unit)
+                    }
+                }
+
+                override fun onCaptureBufferLost(session: CameraCaptureSession, request: CaptureRequest, target: Surface, frameNumber: Long) {
+                    started.complete(null)
+                    lost.complete(Unit)
+                }
+
+                override fun onCaptureSequenceAborted(session: CameraCaptureSession, sequenceId: Int) {
+                    started.complete(null)
+                    lost.complete(Unit)
+                }
+            }, handler)
+        }.isSuccess
+        if (!submitted) return null
+        guiding = scope.launch {
+            val found = withTimeoutOrNull(GUIDE_WAIT_MS) {
+                val at = started.await() ?: return@withTimeoutOrNull null
+                // This request's own image: older ones are an earlier shot's left in the reader (nothing else asks for a still meanwhile: every shot
+                // waits for this one)
+                var image: ByteArray? = null
+                while (image == null) {
+                    val next = select<StillImage?> {
+                        output.images.onReceiveCatching { it.getOrNull() }
+                        lost.onAwait { null }
+                    } ?: break
+                    if (next.timestamp >= at) image = next.use { it.compressedBytes() } else next.close()
+                }
+                image
+            }
+            if (found == null) Log.w(TAG, "No photo of the camera's own for the series' colors")
+            bytes.complete(found)
+        }.also { job -> job.invokeOnCompletion { bytes.complete(null) } }
+        return bytes
+    }
+
     /** A still in flight finishes before its session goes (at most the still's timeout), a motion photo's video gets its 1.5 s after the shot, and a recording is ended and saved. */
     private suspend fun awaitCapture() {
         // A burst ends at once when its session must go; its frames in flight still come (the wait for `capture` below)
         bursting?.let(::stopAsking)
         // Until nothing is in flight (a still, a motion photo's video, Night photos the extension is still putting together), as long as the waits make progress
         while (true) {
+            awaitGuide()
             val before = Triple(capture, clipping.get(), nightInFlight.get())
             if (before.first == null && before.second == 0 && before.third == 0) break
             // The photo's DNG may come a little after it
@@ -2545,6 +2653,11 @@ class CameraEngine(context: Context) {
         const val RESULT_WAIT_MS = 1_000L
         /** The series' frame requests (its HLG preview requests between them aren't). */
         const val SERIES_TAG = "series"
+        const val GUIDE_TAG = "guide"
+
+        /** How long the camera's own photo for a series' colors may take (its processing runs while the series is taken and uploaded). */
+        const val GUIDE_WAIT_MS = 3_000L
+        const val GUIDE_JPEG_QUALITY: Byte = 90
         /** The diagonal of a 35 mm frame, for the EXIF's equivalent focal length. */
         const val FULL_FRAME_DIAGONAL_MM = 43.267
         /** How long after its photo a raw image and the result may still come. */

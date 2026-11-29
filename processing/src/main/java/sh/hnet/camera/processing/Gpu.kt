@@ -217,15 +217,29 @@ internal class Gpu(share: Gpu? = null, private val cache: File? = null) : AutoCl
     /** Waits until the GPU has done everything asked so far (for timing). */
     fun finish() = GLES20.glFinish()
 
-    /** The first GL error since the last call, including one set aside while a program was loaded or stored ([pending]). */
+    /**
+     * The first GL error since the last call, including one set aside while a program was loaded or stored ([pending]); the others queued are cleared with
+     * it – the GL keeps a flag per kind of error, and one left queued came back at the next check as that step's own (a series' frames refused one after
+     * another for an old error).
+     */
     fun error(): Int {
-        val first = pending
+        var first = pending
         pending = GLES20.GL_NO_ERROR
-        return if (first != GLES20.GL_NO_ERROR) first else GLES20.glGetError()
+        repeat(MAX_QUEUED_ERRORS) {
+            val next = GLES20.glGetError()
+            if (next == GLES20.GL_NO_ERROR) return first
+            if (first == GLES20.GL_NO_ERROR) first = next
+        }
+        return first
     }
 
     /** An error the development left before a program's binary was handled: kept, so [error] still reports it after that handling clears its own. */
     private var pending = GLES20.GL_NO_ERROR
+
+    /** An error read by a step that can do without its own work (D39's mapping) put back, so the development still reports one from before it. */
+    fun restoreError(error: Int) {
+        if (pending == GLES20.GL_NO_ERROR) pending = error
+    }
 
     private fun setAsidePendingError() {
         val now = GLES20.glGetError()
@@ -237,13 +251,13 @@ internal class Gpu(share: Gpu? = null, private val cache: File? = null) : AutoCl
      * a whole series' frames, 200 MB, through the development).
      */
     fun unbind() {
-        for (unit in 0 until BOUND_UNITS) {
+        for (unit in 0 until SAMPLER_UNITS) {
             GLES20.glActiveTexture(GLES20.GL_TEXTURE0 + unit)
             GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0)
             GLES20.glBindTexture(GLES30.GL_TEXTURE_2D_ARRAY, 0)
         }
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
-        for (unit in 0 until BOUND_UNITS) GLES31.glBindImageTexture(unit, 0, 0, false, 0, GLES31.GL_READ_ONLY, GLES30.GL_R32F)
+        for (unit in 0 until IMAGE_UNITS) GLES31.glBindImageTexture(unit, 0, 0, false, 0, GLES31.GL_READ_ONLY, GLES30.GL_R32F)
     }
 
     /**
@@ -327,8 +341,12 @@ internal class Gpu(share: Gpu? = null, private val cache: File? = null) : AutoCl
     }
 
     private companion object {
-        /** Texture and image units the programs bind (at most four samplers, two images). */
-        const val BOUND_UNITS = 4
+        /** Texture and image units the programs bind (at most five samplers – RCD's last step, D39's mapping – and three images, the chroma steps). */
+        const val SAMPLER_UNITS = 5
+        const val IMAGE_UNITS = 3
+
+        /** More GL error flags than a context can hold at once (one per kind). */
+        const val MAX_QUEUED_ERRORS = 8
     }
 
     override fun close() {
@@ -372,6 +390,7 @@ internal class Uniforms(private val program: Int) {
 
     fun ints(name: String, vararg values: Int) = when (values.size) {
         2 -> GLES20.glUniform2i(at(name), values[0], values[1])
+        3 -> GLES20.glUniform3i(at(name), values[0], values[1], values[2])
         4 -> GLES20.glUniform4i(at(name), values[0], values[1], values[2], values[3])
         else -> GLES20.glUniform1iv(at(name), values.size, values, 0)
     }

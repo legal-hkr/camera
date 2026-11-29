@@ -150,41 +150,209 @@ void main() {
 """
 
     /**
-     * Malvar–He–Cutler demosaicing (bilinear corrected by the other channels' gradient, 5 × 5 kernels, any 2 × 2 pattern), then the camera's RGB to
-     * linear sRGB by [matrix], negatives cut.
+     * RCD demosaicing (Ratio Corrected Demosaicing, Luis Sanz Rodríguez; RawTherapee's rtengine/rcd_demosaic.cc, GPL-3.0, by Luis Sanz Rodríguez and
+     * Ingo Weyrich), in five passes over the balanced mosaic as the computer prototype's `rcd.py` (D40 A, 28 Nov 2026: Malvar's linear interpolation
+     * left zigzags on window frames and colored dots at bright lights). This one: each pixel's vertical, horizontal and two diagonal high-pass energies
+     * (squared) and the low-pass filter. Mirrored borders.
      */
-    const val DEMOSAIC = HEAD + GRID + """
+    const val RCD_STATS = HEAD + GRID + """
 layout(binding = 0) uniform sampler2D mosaic;
-layout(rgba16f, binding = 0) writeonly uniform highp image2D dst;
-uniform ivec4 cfa;
-uniform mat3 matrix;
+layout(rgba32f, binding = 0) writeonly uniform highp image2D stats;
+layout(r32f, binding = 1) writeonly uniform highp image2D lowPass;
 uniform ivec2 size;
-float at(ivec2 p, int dx, int dy) {
-    return texelFetch(mosaic, ivec2(mirror(p.x + dx, size.x), mirror(p.y + dy, size.y)), 0).r;
+float at(ivec2 p, int dy, int dx) {
+    return clamp(texelFetch(mosaic, ivec2(mirror(p.x + dx, size.x), mirror(p.y + dy, size.y)), 0).r, 0.0, 1.0);
 }
 void main() {
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
     if (p.x >= size.x || p.y >= size.y) return;
     float c = at(p, 0, 0);
-    float n1 = at(p, 0, -1), s1 = at(p, 0, 1), w1 = at(p, -1, 0), e1 = at(p, 1, 0);
-    float n2 = at(p, 0, -2), s2 = at(p, 0, 2), w2 = at(p, -2, 0), e2 = at(p, 2, 0);
-    float d = at(p, -1, -1) + at(p, 1, -1) + at(p, -1, 1) + at(p, 1, 1);
-    float gAtRb = (4.0 * c + 2.0 * (n1 + s1 + w1 + e1) - (n2 + s2 + w2 + e2)) / 8.0;
-    float row = (5.0 * c + 4.0 * (w1 + e1) - (w2 + e2) - d + 0.5 * (n2 + s2)) / 8.0;
-    float col = (5.0 * c + 4.0 * (n1 + s1) - (n2 + s2) - d + 0.5 * (w2 + e2)) / 8.0;
-    float diag = (6.0 * c + 2.0 * d - 1.5 * (n2 + s2 + w2 + e2)) / 8.0;
-    int dy = p.y & 1;
-    int dx = p.x & 1;
-    int here = cfa[dy * 2 + dx];
-    vec3 rgb = vec3(0.0);
-    rgb[here] = c;
-    if (here == 1) {
-        rgb[cfa[dy * 2 + (1 - dx)]] = row;
-        rgb[cfa[(1 - dy) * 2 + dx]] = col;
-    } else {
-        rgb[1] = gAtRb;
-        rgb[2 - here] = diag;
+    float v = (at(p, -3, 0) - at(p, -1, 0) - at(p, 1, 0) + at(p, 3, 0)) - 3.0 * (at(p, -2, 0) + at(p, 2, 0)) + 6.0 * c;
+    float h = (at(p, 0, -3) - at(p, 0, -1) - at(p, 0, 1) + at(p, 0, 3)) - 3.0 * (at(p, 0, -2) + at(p, 0, 2)) + 6.0 * c;
+    float pp = (at(p, -3, -3) - at(p, -1, -1) - at(p, 1, 1) + at(p, 3, 3)) - 3.0 * (at(p, -2, -2) + at(p, 2, 2)) + 6.0 * c;
+    float q = (at(p, -3, 3) - at(p, -1, 1) - at(p, 1, -1) + at(p, 3, -3)) - 3.0 * (at(p, -2, 2) + at(p, 2, -2)) + 6.0 * c;
+    imageStore(stats, p, vec4(v * v, h * h, pp * pp, q * q));
+    float lpf = c + 0.5 * (at(p, -1, 0) + at(p, 1, 0) + at(p, 0, -1) + at(p, 0, 1)) + 0.25 * (at(p, -1, -1) + at(p, -1, 1) + at(p, 1, -1) + at(p, 1, 1));
+    imageStore(lowPass, p, vec4(lpf));
+}
+"""
+
+    /** RCD: the vertical-horizontal (V / (V + H), three pixels along) and the two diagonals' (P / (P + Q)) local discrimination, each its own image. */
+    const val RCD_DIRECTIONS = HEAD + GRID + """
+layout(binding = 0) uniform sampler2D stats;
+layout(r32f, binding = 0) writeonly uniform highp image2D verticalHorizontal;
+layout(r32f, binding = 1) writeonly uniform highp image2D diagonal;
+uniform ivec2 size;
+vec4 at(ivec2 p, int dy, int dx) {
+    return texelFetch(stats, ivec2(mirror(p.x + dx, size.x), mirror(p.y + dy, size.y)), 0);
+}
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= size.x || p.y >= size.y) return;
+    const float EPSSQ = 1e-10;
+    float vStat = max(EPSSQ, at(p, -1, 0).x + at(p, 0, 0).x + at(p, 1, 0).x);
+    float hStat = max(EPSSQ, at(p, 0, -1).y + at(p, 0, 0).y + at(p, 0, 1).y);
+    float pStat = max(EPSSQ, at(p, -1, -1).z + at(p, 0, 0).z + at(p, 1, 1).z);
+    float qStat = max(EPSSQ, at(p, -1, 1).w + at(p, 0, 0).w + at(p, 1, -1).w);
+    imageStore(verticalHorizontal, p, vec4(vStat / (vStat + hStat)));
+    imageStore(diagonal, p, vec4(pStat / (pStat + qStat)));
+}
+"""
+
+    /** RCD step 3: green at the red and blue pixels, the vertical and horizontal ratio-corrected estimates weighed by the refined discrimination. */
+    const val RCD_GREEN = HEAD + GRID + """
+layout(binding = 0) uniform sampler2D mosaic;
+layout(binding = 1) uniform sampler2D lowPass;
+layout(binding = 2) uniform sampler2D verticalHorizontal;
+layout(r32f, binding = 0) writeonly uniform highp image2D green;
+uniform ivec4 cfa;
+uniform ivec2 size;
+float c_(ivec2 p, int dy, int dx) {
+    return clamp(texelFetch(mosaic, ivec2(mirror(p.x + dx, size.x), mirror(p.y + dy, size.y)), 0).r, 0.0, 1.0);
+}
+float l_(ivec2 p, int dy, int dx) {
+    return texelFetch(lowPass, ivec2(mirror(p.x + dx, size.x), mirror(p.y + dy, size.y)), 0).r;
+}
+float vh(ivec2 p, int dy, int dx) {
+    return texelFetch(verticalHorizontal, ivec2(mirror(p.x + dx, size.x), mirror(p.y + dy, size.y)), 0).r;
+}
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= size.x || p.y >= size.y) return;
+    const float EPS = 1e-5;
+    float c = c_(p, 0, 0);
+    if (cfa[(p.y & 1) * 2 + (p.x & 1)] == 1) {
+        imageStore(green, p, vec4(c));
+        return;
     }
+    float nGrad = EPS + (abs(c_(p, -1, 0) - c_(p, 1, 0)) + abs(c - c_(p, -2, 0))) + (abs(c_(p, -1, 0) - c_(p, -3, 0)) + abs(c_(p, -2, 0) - c_(p, -4, 0)));
+    float sGrad = EPS + (abs(c_(p, -1, 0) - c_(p, 1, 0)) + abs(c - c_(p, 2, 0))) + (abs(c_(p, 1, 0) - c_(p, 3, 0)) + abs(c_(p, 2, 0) - c_(p, 4, 0)));
+    float wGrad = EPS + (abs(c_(p, 0, -1) - c_(p, 0, 1)) + abs(c - c_(p, 0, -2))) + (abs(c_(p, 0, -1) - c_(p, 0, -3)) + abs(c_(p, 0, -2) - c_(p, 0, -4)));
+    float eGrad = EPS + (abs(c_(p, 0, -1) - c_(p, 0, 1)) + abs(c - c_(p, 0, 2))) + (abs(c_(p, 0, 1) - c_(p, 0, 3)) + abs(c_(p, 0, 2) - c_(p, 0, 4)));
+    float lpf = l_(p, 0, 0);
+    float nEst = c_(p, -1, 0) * (lpf + lpf) / (EPS + lpf + l_(p, -2, 0));
+    float sEst = c_(p, 1, 0) * (lpf + lpf) / (EPS + lpf + l_(p, 2, 0));
+    float wEst = c_(p, 0, -1) * (lpf + lpf) / (EPS + lpf + l_(p, 0, -2));
+    float eEst = c_(p, 0, 1) * (lpf + lpf) / (EPS + lpf + l_(p, 0, 2));
+    float vEst = (sGrad * nEst + nGrad * sEst) / (nGrad + sGrad);
+    float hEst = (wGrad * eEst + eGrad * wEst) / (eGrad + wGrad);
+    float central = vh(p, 0, 0);
+    float neighbourhood = 0.25 * ((vh(p, -1, -1) + vh(p, -1, 1)) + (vh(p, 1, -1) + vh(p, 1, 1)));
+    float disc = abs(0.5 - central) < abs(0.5 - neighbourhood) ? neighbourhood : central;
+    imageStore(green, p, vec4(disc * hEst + (1.0 - disc) * vEst));
+}
+"""
+
+    /** RCD step 4.2: red at the blue pixels and blue at the red ones, along the diagonals; the red and blue planes as known so far (0 at the green pixels). */
+    const val RCD_RED_BLUE = HEAD + GRID + """
+layout(binding = 0) uniform sampler2D mosaic;
+layout(binding = 1) uniform sampler2D green;
+layout(binding = 2) uniform sampler2D diagonal;
+layout(r32f, binding = 0) writeonly uniform highp image2D red;
+layout(r32f, binding = 1) writeonly uniform highp image2D blue;
+uniform ivec4 cfa;
+uniform ivec2 size;
+ivec2 q_(ivec2 p, int dy, int dx) {
+    return ivec2(mirror(p.x + dx, size.x), mirror(p.y + dy, size.y));
+}
+float c_(ivec2 p, int dy, int dx) {
+    return clamp(texelFetch(mosaic, q_(p, dy, dx), 0).r, 0.0, 1.0);
+}
+float g_(ivec2 p, int dy, int dx) {
+    return texelFetch(green, q_(p, dy, dx), 0).r;
+}
+float pq(ivec2 p, int dy, int dx) {
+    return texelFetch(diagonal, q_(p, dy, dx), 0).r;
+}
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= size.x || p.y >= size.y) return;
+    const float EPS = 1e-5;
+    int here = cfa[(p.y & 1) * 2 + (p.x & 1)];
+    float c = c_(p, 0, 0);
+    if (here == 1) {
+        imageStore(red, p, vec4(0.0));
+        imageStore(blue, p, vec4(0.0));
+        return;
+    }
+    // The other of red and blue sits on this pixel's diagonals
+    float g = g_(p, 0, 0);
+    float central = pq(p, 0, 0);
+    float neighbourhood = 0.25 * (pq(p, -1, -1) + pq(p, -1, 1) + pq(p, 1, -1) + pq(p, 1, 1));
+    float disc = abs(0.5 - central) < abs(0.5 - neighbourhood) ? neighbourhood : central;
+    float nwGrad = EPS + abs(c_(p, -1, -1) - c_(p, 1, 1)) + abs(c_(p, -1, -1) - c_(p, -3, -3)) + abs(g - g_(p, -2, -2));
+    float neGrad = EPS + abs(c_(p, -1, 1) - c_(p, 1, -1)) + abs(c_(p, -1, 1) - c_(p, -3, 3)) + abs(g - g_(p, -2, 2));
+    float swGrad = EPS + abs(c_(p, -1, 1) - c_(p, 1, -1)) + abs(c_(p, 1, -1) - c_(p, 3, -3)) + abs(g - g_(p, 2, -2));
+    float seGrad = EPS + abs(c_(p, -1, -1) - c_(p, 1, 1)) + abs(c_(p, 1, 1) - c_(p, 3, 3)) + abs(g - g_(p, 2, 2));
+    float nwEst = c_(p, -1, -1) - g_(p, -1, -1);
+    float neEst = c_(p, -1, 1) - g_(p, -1, 1);
+    float swEst = c_(p, 1, -1) - g_(p, 1, -1);
+    float seEst = c_(p, 1, 1) - g_(p, 1, 1);
+    float pEst = (nwGrad * seEst + seGrad * nwEst) / (nwGrad + seGrad);
+    float qEst = (neGrad * swEst + swGrad * neEst) / (neGrad + swGrad);
+    float other = g + disc * qEst + (1.0 - disc) * pEst;
+    imageStore(red, p, vec4(here == 0 ? c : other));
+    imageStore(blue, p, vec4(here == 0 ? other : c));
+}
+"""
+
+    /**
+     * RCD step 4.3: red and blue at the green pixels, vertically and horizontally from the red-blue plane, weighed by the refined discrimination; then
+     * the camera-to-sRGB [matrix] (linear, negatives to 0) as the half-float picture the development goes on with.
+     */
+    const val RCD_FINISH = HEAD + GRID + """
+layout(binding = 1) uniform sampler2D green;
+layout(binding = 2) uniform sampler2D red;
+layout(binding = 3) uniform sampler2D blue;
+layout(binding = 4) uniform sampler2D verticalHorizontal;
+layout(rgba16f, binding = 0) writeonly uniform highp image2D dst;
+uniform ivec4 cfa;
+uniform mat3 matrix;
+uniform ivec2 size;
+ivec2 q_(ivec2 p, int dy, int dx) {
+    return ivec2(mirror(p.x + dx, size.x), mirror(p.y + dy, size.y));
+}
+float g_(ivec2 p, int dy, int dx) {
+    return texelFetch(green, q_(p, dy, dx), 0).r;
+}
+vec2 rb(ivec2 p, int dy, int dx) {
+    ivec2 q = q_(p, dy, dx);
+    return vec2(texelFetch(red, q, 0).r, texelFetch(blue, q, 0).r);
+}
+float vh(ivec2 p, int dy, int dx) {
+    return texelFetch(verticalHorizontal, q_(p, dy, dx), 0).r;
+}
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= size.x || p.y >= size.y) return;
+    const float EPS = 1e-5;
+    float g = g_(p, 0, 0);
+    vec2 red_blue = rb(p, 0, 0);
+    if (cfa[(p.y & 1) * 2 + (p.x & 1)] == 1) {
+        float central = vh(p, 0, 0);
+        float neighbourhood = 0.25 * ((vh(p, -1, -1) + vh(p, -1, 1)) + (vh(p, 1, -1) + vh(p, 1, 1)));
+        float disc = abs(0.5 - central) < abs(0.5 - neighbourhood) ? neighbourhood : central;
+        float n1 = EPS + abs(g - g_(p, -2, 0));
+        float s1 = EPS + abs(g - g_(p, 2, 0));
+        float w1 = EPS + abs(g - g_(p, 0, -2));
+        float e1 = EPS + abs(g - g_(p, 0, 2));
+        vec2 n = rb(p, -1, 0), s = rb(p, 1, 0), w = rb(p, 0, -1), e = rb(p, 0, 1);
+        vec2 n3 = rb(p, -3, 0), s3 = rb(p, 3, 0), w3 = rb(p, 0, -3), e3 = rb(p, 0, 3);
+        vec2 snAbs = abs(n - s);
+        vec2 ewAbs = abs(w - e);
+        vec2 nGrad = n1 + snAbs + abs(n - n3);
+        vec2 sGrad = s1 + snAbs + abs(s - s3);
+        vec2 wGrad = w1 + ewAbs + abs(w - w3);
+        vec2 eGrad = e1 + ewAbs + abs(e - e3);
+        vec2 nEst = n - g_(p, -1, 0);
+        vec2 sEst = s - g_(p, 1, 0);
+        vec2 wEst = w - g_(p, 0, -1);
+        vec2 eEst = e - g_(p, 0, 1);
+        vec2 vEst = (nGrad * sEst + sGrad * nEst) / (nGrad + sGrad);
+        vec2 hEst = (eGrad * wEst + wGrad * eEst) / (eGrad + wGrad);
+        red_blue = g + disc * hEst + (1.0 - disc) * vEst;
+    }
+    vec3 rgb = max(vec3(red_blue.x, g, red_blue.y), vec3(0.0));
     imageStore(dst, p, vec4(max(matrix * rgb, vec3(0.0)), 0.0));
 }
 """
@@ -567,6 +735,104 @@ void main() {
 }
 """
 
+    /** D39: the finished picture's lightness and its square, for the guided filter that splits it into a smooth base and the detail. */
+    const val GUIDE_MOMENTS = HEAD + GRID + """
+layout(binding = 0) uniform sampler2D display;
+layout(rgba32f, binding = 0) writeonly uniform highp image2D dst;
+uniform ivec2 size;
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= size.x || p.y >= size.y) return;
+    float l = dot(texelFetch(display, p, 0).rgb, LUMA);
+    imageStore(dst, p, vec4(l, l * l, 0.0, 0.0));
+}
+"""
+
+    /**
+     * D39 A (28 Nov 2026), the prototype's `two_stage` at full size: our picture split into a smooth base (the guided filter's box means of a and b)
+     * and its detail; the base through the global color table (trilinear) and the lightness grid (trilinear over place and brightness: the phone's local
+     * light); the detail added back scaled as the light changed (0.5–1.5); blended by how sure the place is (the small map stretched as OpenCV's linear
+     * resize) with the whole picture's affine transform of our picture.
+     */
+    const val GUIDE_APPLY = HEAD + GRID + """
+layout(binding = 0) uniform sampler2D display;
+layout(binding = 1) uniform sampler2D coefficients;
+layout(binding = 2) uniform sampler2D lut;
+layout(binding = 3) uniform sampler2D light;
+layout(binding = 4) uniform sampler2D sure;
+layout(rgba32f, binding = 0) writeonly uniform highp image2D dst;
+uniform ivec2 size;
+uniform ivec2 sureSize;
+uniform ivec3 grid;
+uniform int lutSize;
+uniform vec4 safe[3];
+vec3 table(vec3 c) {
+    vec3 pos = clamp(c, 0.0, 1.0) * float(lutSize - 1);
+    ivec3 i0 = ivec3(floor(pos));
+    vec3 f = pos - vec3(i0);
+    vec3 out3 = vec3(0.0);
+    for (int d = 0; d < 8; d++) {
+        ivec3 o = ivec3((d >> 2) & 1, (d >> 1) & 1, d & 1);
+        ivec3 idx = min(i0 + o, ivec3(lutSize - 1));
+        vec3 w3 = mix(vec3(1.0) - f, f, vec3(o));
+        out3 += w3.x * w3.y * w3.z * texelFetch(lut, ivec2(idx.y * lutSize + idx.z, idx.x), 0).rgb;
+    }
+    return clamp(out3, 0.0, 1.0);
+}
+float lightness(ivec2 p, float l) {
+    float y = (float(p.y) + 0.5) / float(size.y) * float(grid.x - 1);
+    float x = (float(p.x) + 0.5) / float(size.x) * float(grid.y - 1);
+    float z = clamp(l, 0.0, 1.0) * float(grid.z - 1);
+    int y0 = int(floor(y));
+    int x0 = int(floor(x));
+    int z0 = int(floor(z));
+    float total = 0.0;
+    for (int d = 0; d < 8; d++) {
+        int iy = clamp(y0 + ((d >> 2) & 1), 0, grid.x - 1);
+        int ix = clamp(x0 + ((d >> 1) & 1), 0, grid.y - 1);
+        int iz = clamp(z0 + (d & 1), 0, grid.z - 1);
+        float w = clamp(1.0 - abs(y - float(iy)), 0.0, 1.0) * clamp(1.0 - abs(x - float(ix)), 0.0, 1.0) * clamp(1.0 - abs(z - float(iz)), 0.0, 1.0);
+        vec2 gainOffset = texelFetch(light, ivec2(ix * grid.z + iz, iy), 0).xy;
+        total += w * (gainOffset.x * l + gainOffset.y);
+    }
+    return clamp(total, 0.0, 1.0);
+}
+float sureAt(ivec2 p) {
+    vec2 at = (vec2(p) + 0.5) * vec2(sureSize) / vec2(size) - 0.5;
+    vec2 base = floor(at);
+    vec2 f = at - base;
+    ivec2 i0 = ivec2(base);
+    ivec2 a = clamp(i0, ivec2(0), sureSize - 1);
+    ivec2 b = clamp(i0 + 1, ivec2(0), sureSize - 1);
+    if (at.x < 0.0) f.x = 0.0;
+    if (at.y < 0.0) f.y = 0.0;
+    if (i0.x >= sureSize.x - 1) f.x = 0.0;
+    if (i0.y >= sureSize.y - 1) f.y = 0.0;
+    float top = mix(texelFetch(sure, ivec2(a.x, a.y), 0).r, texelFetch(sure, ivec2(b.x, a.y), 0).r, f.x);
+    float bottom = mix(texelFetch(sure, ivec2(a.x, b.y), 0).r, texelFetch(sure, ivec2(b.x, b.y), 0).r, f.x);
+    return mix(top, bottom, f.y);
+}
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= size.x || p.y >= size.y) return;
+    vec3 ours = texelFetch(display, p, 0).rgb;
+    float l = dot(ours, LUMA);
+    vec2 ab = texelFetch(coefficients, p, 0).xy;
+    float detail = l - (ab.x * l + ab.y);
+    vec3 base = clamp(ours - detail, 0.0, 1.0);
+    vec3 colored = table(base);
+    float cl = dot(colored, LUMA);
+    float gain = lightness(p, cl) / max(cl, 1e-3);
+    vec3 mapped = clamp(colored * gain, 0.0, 1.0);
+    float scale = clamp(dot(mapped, LUMA) / max(dot(base, LUMA), 1e-3), 0.5, 1.5);
+    vec3 local = clamp(mapped + detail * scale, 0.0, 1.0);
+    vec4 x = vec4(ours, 1.0);
+    vec3 whole = clamp(vec3(dot(x, safe[0]), dot(x, safe[1]), dot(x, safe[2])), 0.0, 1.0);
+    float s = sureAt(p);
+    imageStore(dst, p, vec4(s * local + (1.0 - s) * whole, 1.0));
+}
+"""
+
     /** Local contrast in the bright parts: the curve's value against its guided base (box means of a and b), added back as much as [clarity] says. */
     const val CLARITY = HEAD + GRID + """
 layout(binding = 0) uniform sampler2D curve;
@@ -597,8 +863,29 @@ layout(r32f, binding = 1) writeonly uniform highp image2D noise;
 uniform float gain;
 uniform float noiseS;
 uniform float noiseO;
+layout(binding = 2) uniform sampler2D averaged;
 uniform float frames;
+uniform int perTile;
+uniform ivec2 tiles;
 uniform ivec2 size;
+// The frames each place really averaged: the merge's tiles' map stretched over the picture as OpenCV's linear resize does (half-pixel centers)
+float averagedAt(ivec2 p) {
+    if (perTile == 0) return frames;
+    vec2 at = (vec2(p) + 0.5) * vec2(tiles) / vec2(size) - 0.5;
+    vec2 base = floor(at);
+    vec2 f = at - base;
+    ivec2 i0 = ivec2(base);
+    ivec2 a = clamp(i0, ivec2(0), tiles - 1);
+    ivec2 b = clamp(i0 + 1, ivec2(0), tiles - 1);
+    // OpenCV holds the edge: before the first center the first value, past the last the last
+    if (at.x < 0.0) f.x = 0.0;
+    if (at.y < 0.0) f.y = 0.0;
+    if (i0.x >= tiles.x - 1) f.x = 0.0;
+    if (i0.y >= tiles.y - 1) f.y = 0.0;
+    float top = mix(texelFetch(averaged, ivec2(a.x, a.y), 0).r, texelFetch(averaged, ivec2(b.x, a.y), 0).r, f.x);
+    float bottom = mix(texelFetch(averaged, ivec2(a.x, b.y), 0).r, texelFetch(averaged, ivec2(b.x, b.y), 0).r, f.x);
+    return mix(top, bottom, f.y);
+}
 void main() {
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
     if (p.x >= size.x || p.y >= size.y) return;
@@ -608,7 +895,7 @@ void main() {
     vec3 out3 = lin * (linearFromSrgb(clamp(texelFetch(curve, p, 0).r, 0.0, 1.0)) / lum);
     imageStore(display, p, vec4(srgb(out3.r), srgb(out3.g), srgb(out3.b), 1.0));
     float level = max(dot(c, LUMA), 1e-5);
-    imageStore(noise, p, vec4(sqrt((noiseS * level + noiseO) / frames) / level));
+    imageStore(noise, p, vec4(sqrt((noiseS * level + noiseO) / averagedAt(p)) / level));
 }
 """
 
@@ -1131,6 +1418,9 @@ void main() {
     vec4 totalRe = vec4(0.0);
     vec4 totalIm = vec4(0.0);
     vec4 weights = vec4(0.0);
+    // Per coefficient: how much the reference stood in for the others (Σa) and Σ(1 − a)² – the merged coefficient's own remaining noise
+    vec4 kept = vec4(0.0);
+    vec4 takenSq = vec4(0.0);
 """ + (-1..6).joinToString("") { slot -> mergeSlot(slot) } + """
     float n = float(count);
     totalRe /= n;
@@ -1140,7 +1430,9 @@ void main() {
         float fx = float(i < 8 ? i : i - 16) / 16.0;
         float radius = sqrt(fy * fy + fx * fx) * 16.0;
         vec4 power = totalRe * totalRe + totalIm * totalIm;
-        vec4 residual = spatial * variance / n * (radius / 16.0 * 4.0 + 0.25);
+        // The noise this coefficient really kept (28 Nov 2026): where the others were turned down a single frame's noise stayed, not variance / n
+        vec4 remaining = variance * ((1.0 + kept) * (1.0 + kept) + takenSq) / (n * n);
+        vec4 residual = spatial * remaining * (radius / 16.0 * 4.0 + 0.25);
         vec4 shrink = power / (power + residual);
         totalRe *= shrink;
         totalIm *= shrink;
@@ -1211,6 +1503,8 @@ void main() {
                 "    vec4 weight$n = active$n * power$n / (power$n + temporal * variance);\n" +
                 "    totalRe += active$n * (cRe$n + weight$n * dRe$n);\n" +
                 "    totalIm += active$n * (cIm$n + weight$n * dIm$n);\n" +
+                "    kept += weight$n;\n" +
+                "    takenSq += active$n * (1.0 - weight$n) * (1.0 - weight$n);\n" +
                 "    if (i <= 8) weights += weight$n;\n"
         }
         return read + """

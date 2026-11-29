@@ -2,8 +2,10 @@ package sh.hnet.camera.diag.live
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Gainmap
 import android.graphics.ImageFormat
+import android.graphics.Matrix
 import android.graphics.SurfaceTexture
 import android.hardware.Sensor
 import android.hardware.SensorEvent
@@ -25,6 +27,7 @@ import android.os.SystemClock
 import android.util.Range
 import android.util.Size
 import android.view.Surface
+import java.io.ByteArrayInputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.channels.Channels
@@ -48,6 +51,7 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import androidx.core.content.edit
 import androidx.core.graphics.createBitmap
+import androidx.exifinterface.media.ExifInterface
 import sh.hnet.camera.capabilities.Names
 import sh.hnet.camera.capabilities.area
 import sh.hnet.camera.capabilities.jsonOf
@@ -57,6 +61,7 @@ import sh.hnet.camera.diag.R
 import sh.hnet.camera.processing.Developed
 import sh.hnet.camera.processing.Developer
 import sh.hnet.camera.processing.FrameMeta
+import sh.hnet.camera.processing.GuideImage
 import sh.hnet.camera.processing.from
 
 /** A lens behind a logical camera (or the camera itself when it has none) and the logical camera's zoom ratio at which it shows its own field of view. */
@@ -247,7 +252,9 @@ class QualityTests(context: Context, private val preview: PreviewHost) {
     }
 
     // The camera's own photo (Ultra HDR where offered) at a zoom ratio, with the lens it chose
-    private suspend fun photo(device: CameraDevice, thread: CameraThread, surface: Surface, chars: CameraCharacteristics, zoom: Float, folder: String, name: String): JsonObject {
+    private suspend fun photo(
+        device: CameraDevice, thread: CameraThread, surface: Surface, chars: CameraCharacteristics, zoom: Float, folder: String, name: String, keep: ((ByteArray) -> Unit)? = null,
+    ): JsonObject {
         val map = map(chars)
         val format = if (largest(map, ImageFormat.JPEG_R) != null) ImageFormat.JPEG_R else ImageFormat.JPEG
         val size = largest(map, format)!!
@@ -265,6 +272,7 @@ class QualityTests(context: Context, private val preview: PreviewHost) {
                 }
                 val result = session.captureOnce(request.build(), thread)
                 val bytes = queue.next().use { it.compressedBytes() }
+                keep?.invoke(bytes)
                 withContext(Dispatchers.IO) { Media.writeDownload(resolver, folder, name, "image/jpeg") { it.write(bytes) } }
                 return buildJsonObject {
                     put("file", name)
@@ -579,10 +587,11 @@ class QualityTests(context: Context, private val preview: PreviewHost) {
             var first: FrameMeta? = null
             var metadata: JsonObject? = null
             val refused = ArrayList<String>()
+            var cameraJpeg: ByteArray? = null
             val captured = manager.withCamera(id) { device, thread ->
                 buildJsonObject {
                     put("folder", "${Media.REPORT_DIR}/$folder")
-                    val reference = photo(device, thread, surface, chars, 1f, folder, "z1.0_camera.jpg")
+                    val reference = photo(device, thread, surface, chars, 1f, folder, "z1.0_camera.jpg") { cameraJpeg = it }
                     put("camera", reference)
                     val active = reference["activePhysicalId"]?.let { (it as? JsonPrimitive)?.content }
                     val lens = lenses.firstOrNull { it.id == active } ?: lenses.minBy { abs(ln(it.zoom)) }
@@ -620,8 +629,9 @@ class QualityTests(context: Context, private val preview: PreviewHost) {
                     put("gpu", buildJsonObject { put("skipped", "no RAW frame the development can describe") })
                 }
             }
+            val guide = cameraJpeg?.let { guideOf(it, chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0) }
             val gpu = try {
-                gpuDevelopment(developer, into, numbers, folder, meta, metadata)
+                gpuDevelopment(developer, into, numbers, folder, meta, metadata, guide)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
@@ -645,6 +655,24 @@ class QualityTests(context: Context, private val preview: PreviewHost) {
         }
     }
 
+    /**
+     * The camera's photo as the development's guide (D39): a quarter of its size, lying as the sensor does – the photo was asked for upright, so a camera
+     * that turned its pixels (EXIF says normal) is turned back; one that only wrote the turn into the EXIF is as the sensor already.
+     */
+    private fun guideOf(jpeg: ByteArray, sensorOrientation: Int): GuideImage? = runCatching {
+        val decoded = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size, BitmapFactory.Options().apply { inSampleSize = 4 }) ?: return null
+        val exif = ExifInterface(ByteArrayInputStream(jpeg)).getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
+        val turned = exif == ExifInterface.ORIENTATION_NORMAL || exif == ExifInterface.ORIENTATION_UNDEFINED
+        val bitmap = if (turned && sensorOrientation % 360 != 0) {
+            Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, Matrix().apply { postRotate(-sensorOrientation.toFloat()) }, false).also { if (it !== decoded) decoded.recycle() }
+        } else {
+            decoded
+        }
+        // The bytes as decoded (getPixels would convert a Display P3 photo to sRGB)
+        val bytes = ByteBuffer.allocate(bitmap.byteCount).also { bitmap.copyPixelsToBuffer(it) }.array()
+        GuideImage.fromRgba(bytes, bitmap.width, bitmap.height, subsample = 4).also { bitmap.recycle() }
+    }.getOrNull()
+
     /** Why a RAW frame can't be described for the development (what [FrameMeta.from] needs): the size, the color filter, the neutral point. */
     private fun whyNoMeta(chars: CameraCharacteristics, result: CaptureResult, width: Int, height: Int): String {
         val pre = chars.get(CameraCharacteristics.SENSOR_INFO_PRE_CORRECTION_ACTIVE_ARRAY_SIZE)
@@ -660,19 +688,33 @@ class QualityTests(context: Context, private val preview: PreviewHost) {
      * The series merged and developed: its PNG, numbers and times, the merge's reference and tile shifts (a binary file: int16 y, x per tile, frame after
      * frame); errors (out of memory too) go to the report.
      */
-    private suspend fun gpuDevelopment(developer: Developer, series: Developer.Series, numbers: List<Int>, folder: String, meta: FrameMeta, metadata: JsonObject?): JsonObject {
+    private suspend fun gpuDevelopment(
+        developer: Developer, series: Developer.Series, numbers: List<Int>, folder: String, meta: FrameMeta, metadata: JsonObject?, guide: GuideImage?,
+    ): JsonObject {
         val frames = series.frames
         val (developed, renderer) = withContext(Dispatchers.Default) {
-            developer.develop(series) { step, bytes ->
+            developer.develop(series, progress = { step, bytes ->
                 processSteps.edit(commit = true) { putString("step", "$frames frames: $step (GPU memory held: ${bytes / 1_000_000} MB)") }
-            } to developer.renderer
+            }, guide = guide?.let { { it } }, keepUnguided = true) to developer.renderer
         }
-        val merged = saveDeveloped(developed, folder, "z1.0_ev0_merged_gpu.png", numbers, meta.orientation)
+        // Our own development as the prototype's develop.py makes it (gpucheck compares the two), and with the camera's colors (D39) next to it
+        val own = developed.unguided?.takeIf { developed.guided }
+        if (own != null) {
+            processSteps.edit(commit = true) { putString("step", "saving z1.0_ev0_merged_gpu.png") }
+            val bitmap = createBitmap(developed.width, developed.height, Bitmap.Config.ARGB_8888)
+            bitmap.copyPixelsFromBuffer(own.position(0))
+            withContext(Dispatchers.IO) {
+                Media.writeDownload(resolver, folder, "z1.0_ev0_merged_gpu.png", "image/png") { check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it)) { "PNG not written" } }
+            }
+            bitmap.recycle()
+        }
+        val merged = saveDeveloped(developed, folder, if (developed.guided) "z1.0_ev0_guided_gpu.png" else "z1.0_ev0_merged_gpu.png", numbers, meta.orientation)
         processSteps.edit(commit = true) { clear() }
         return buildJsonObject {
             put("renderer", renderer)
             put("frames", frames)
             put("fallback", developed.fallback)
+            put("guide", if (guide == null) "no camera photo" else if (developed.guided) "guided" else "not matched")
             put("merged", merged)
             put("meta", metaJson(meta))
             metadata?.let { put("camera2", it) }
