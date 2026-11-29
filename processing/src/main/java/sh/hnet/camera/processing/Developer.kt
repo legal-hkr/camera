@@ -41,6 +41,10 @@ class Developed(
     /** Our own development before the phone's colors (8 bits, as [rgba]), when it was asked for (the diagnostics' comparison). */
     var unguided: ByteBuffer? = null
         internal set
+
+    /** With the phone's tones and colors but before its detail (8 bits, as [rgba]), when our own development was asked for too. */
+    var beforeDetail: ByteBuffer? = null
+        internal set
 }
 
 /**
@@ -311,6 +315,7 @@ private class Pass(
     private val keepUnguided: Boolean = false,
 ) {
     private val times = LinkedHashMap<String, Double>()
+    private var beforeDetail: ByteBuffer? = null
     private val stats = LinkedHashMap<String, Double>()
 
     /** The frame whose metadata the development takes: the series' reference once it is known. */
@@ -413,6 +418,7 @@ private class Pass(
         return Developed(cw, ch, bytes, gainMap, stats, times, report, profile).also {
             it.guided = tonedBy != null
             it.unguided = unguided
+            it.beforeDetail = beforeDetail
         }
     }
 
@@ -494,6 +500,7 @@ private class Pass(
     private fun phoneLook(finished: Texture, phone: Phone): Texture {
         val colored = extra { colors(finished, phone) } ?: return finished
         finished.close()
+        if (keepUnguided) beforeDetail = runCatching { toBytes(colored) }.getOrNull()
         val detailed = extra { detail(colored, phone) } ?: return colored
         colored.close()
         return detailed
@@ -574,8 +581,11 @@ private class Pass(
         val qw = quarter.width
         val qh = quarter.height
         val tables = Guided.fitDetail(quarter.use { gpu.read(it, 3) }, phone.placement.sample(qw, qh), qw, qh)
-        mark("guide: detail")
         val cells = Guided.L_CENTERS.size * Guided.A_CENTERS.size
+        // Each octave's mean gain and the smallest (below 1: less detail than ours), for the report
+        for (j in 0 until Guided.LEVELS) stats["detailGain$j"] = tables.copyOfRange(j * cells, (j + 1) * cells).average()
+        stats["detailMin"] = tables.min().toDouble()
+        mark("guide: detail")
         val levels = ArrayList<Texture>()
         var collapsed: Texture? = null
         try {

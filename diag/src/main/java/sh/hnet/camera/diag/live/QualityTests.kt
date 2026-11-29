@@ -3,6 +3,7 @@ package sh.hnet.camera.diag.live
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.ColorSpace
 import android.graphics.Gainmap
 import android.graphics.ImageFormat
 import android.graphics.Matrix
@@ -660,7 +661,7 @@ class QualityTests(context: Context, private val preview: PreviewHost) {
      * that turned its pixels (EXIF says normal) is turned back; one that only wrote the turn into the EXIF is as the sensor already.
      */
     private fun guideOf(jpeg: ByteArray, sensorOrientation: Int): GuideImage? = runCatching {
-        val decoded = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size, BitmapFactory.Options().apply { inSampleSize = 2 }) ?: return null
+        val decoded = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size, BitmapFactory.Options().apply { inSampleSize = 2; inPreferredColorSpace = ColorSpace.get(ColorSpace.Named.SRGB) }) ?: return null
         val exif = ExifInterface(ByteArrayInputStream(jpeg)).getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
         val turned = exif == ExifInterface.ORIENTATION_NORMAL || exif == ExifInterface.ORIENTATION_UNDEFINED
         val bitmap = if (turned && sensorOrientation % 360 != 0) {
@@ -668,7 +669,7 @@ class QualityTests(context: Context, private val preview: PreviewHost) {
         } else {
             decoded
         }
-        // The bytes as decoded (getPixels would convert a Display P3 photo to sRGB)
+        // The bytes as decoded, in sRGB (the camera's photo is Display P3: read as sRGB its colors lost saturation)
         val bytes = ByteBuffer.allocate(bitmap.byteCount).also { bitmap.copyPixelsToBuffer(it) }.array()
         GuideImage.fromRgba(bytes, bitmap.width, bitmap.height, subsample = 2).also { bitmap.recycle() }
     }.getOrNull()
@@ -699,15 +700,9 @@ class QualityTests(context: Context, private val preview: PreviewHost) {
         }
         // Our own development as the prototype's develop.py makes it (gpucheck compares the two), and with the camera's tones and colors (D45) next to it
         val own = developed.unguided?.takeIf { developed.guided }
-        if (own != null) {
-            processSteps.edit(commit = true) { putString("step", "saving z1.0_ev0_merged_gpu.png") }
-            val bitmap = createBitmap(developed.width, developed.height, Bitmap.Config.ARGB_8888)
-            bitmap.copyPixelsFromBuffer(own.position(0))
-            withContext(Dispatchers.IO) {
-                Media.writeDownload(resolver, folder, "z1.0_ev0_merged_gpu.png", "image/png") { check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it)) { "PNG not written" } }
-            }
-            bitmap.recycle()
-        }
+        if (own != null) savePng(own, developed.width, developed.height, folder, "z1.0_ev0_merged_gpu.png")
+        // With the camera's tones and colors but before its detail (which step blurs or sharpens)
+        developed.beforeDetail?.takeIf { developed.guided }?.let { savePng(it, developed.width, developed.height, folder, "z1.0_ev0_colors_gpu.png") }
         val merged = saveDeveloped(developed, folder, if (developed.guided) "z1.0_ev0_guided_gpu.png" else "z1.0_ev0_merged_gpu.png", numbers, meta.orientation)
         processSteps.edit(commit = true) { clear() }
         return buildJsonObject {
@@ -719,6 +714,17 @@ class QualityTests(context: Context, private val preview: PreviewHost) {
             put("meta", metaJson(meta))
             metadata?.let { put("camera2", it) }
         }
+    }
+
+    /** A picture's 8-bit RGBA bytes ([width] × [height]) saved as a PNG. */
+    private suspend fun savePng(rgba: ByteBuffer, width: Int, height: Int, folder: String, name: String) {
+        processSteps.edit(commit = true) { putString("step", "saving $name") }
+        val bitmap = createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        bitmap.copyPixelsFromBuffer(rgba.position(0))
+        withContext(Dispatchers.IO) {
+            Media.writeDownload(resolver, folder, name, "image/png") { check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it)) { "PNG not written" } }
+        }
+        bitmap.recycle()
     }
 
     /** A developed picture saved as a PNG (and a series' tile shifts as a binary file); its numbers for the report. */

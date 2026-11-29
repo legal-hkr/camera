@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.ColorSpace
 import android.graphics.Gainmap
 import android.graphics.Matrix
 import android.os.BatteryManager
@@ -209,16 +210,19 @@ class PhotoProcessor(private val context: Context) {
     }
 
     /**
-     * The camera's own JPEG as the development's [GuideImage]: half its size (the decoder's own subsampling), its values as stored (no conversion
-     * to another color space: the prototype compared them so), lying as stored (the camera was asked for no turn).
+     * The camera's own JPEG as the development's [GuideImage]: half its size (the decoder's own subsampling), converted to sRGB by the decoder,
+     * lying as stored (the camera was asked for no turn).
      */
     private fun guideOf(jpeg: ByteArray, zoom: Double): GuideImage? = runCatching {
-        val options = BitmapFactory.Options().apply { inSampleSize = GUIDE_SUBSAMPLE }
+        // In sRGB as our picture is: the camera's photo is Display P3, and its values read as sRGB gave a gray sky
+        val options = BitmapFactory.Options().apply {
+            inSampleSize = GUIDE_SUBSAMPLE
+            inPreferredColorSpace = ColorSpace.get(ColorSpace.Named.SRGB)
+        }
         val bitmap = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size, options) ?: return null
         try {
             val w = bitmap.width
             val h = bitmap.height
-            // The bytes as decoded (getPixels would convert a Display P3 photo to sRGB)
             val bytes = ByteBuffer.allocate(bitmap.byteCount).also { bitmap.copyPixelsToBuffer(it) }.array()
             GuideImage.fromRgba(bytes, w, h, zoom, GUIDE_SUBSAMPLE)
         } finally {

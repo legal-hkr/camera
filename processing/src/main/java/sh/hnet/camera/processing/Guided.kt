@@ -38,7 +38,8 @@ class GuideImage(val width: Int, val height: Int, val rgb: ByteArray, val zoom: 
     companion object {
         /**
          * From a decoded picture's RGBA bytes (8 bits a channel, row by row, as `Bitmap.copyPixelsToBuffer` gives an ARGB_8888 bitmap: its values as
-         * stored, in the picture's own color space), [subsample] the decoder's reduction. Kept as bytes: at half the photo's size floats took 38 MB.
+         * decoded, in sRGB – the Pixel's photos are Display P3, read as sRGB their colors lost saturation), [subsample] the decoder's reduction. Kept as
+         * bytes: at half the photo's size floats took 38 MB.
          */
         fun fromRgba(bytes: ByteArray, width: Int, height: Int, zoom: Double = 1.0, subsample: Int = 2): GuideImage {
             val rgb = ByteArray(width * height * 3)
