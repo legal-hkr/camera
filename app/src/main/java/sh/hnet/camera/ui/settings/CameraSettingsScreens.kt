@@ -74,8 +74,9 @@ private fun cameraSettings(): Pair<CameraSettings, List<CameraSpec>> {
 }
 
 /**
- * Settings › Photos (SPEC §17.2): motion photo, Ultra HDR, mirrored selfies, the shutter's sound, QR codes, location. RAW comes with Pro. What the phone can't do
- * isn't shown: Ultra HDR without JPEG_R, the mirror without a front camera, the sound where the law plays it anyway.
+ * Settings › Photos (SPEC §17.2): motion photo, Ultra HDR, the app's own processing, mirrored selfies, the shutter's sound, QR codes, location. RAW comes with
+ * Pro. What the phone can't do isn't shown: Ultra HDR without JPEG_R, own processing without a raw stream, the mirror without a front camera, the sound where
+ * the law plays it anyway.
  */
 @Composable
 fun PhotosSettingsScreen(onBack: () -> Unit) {
@@ -109,6 +110,12 @@ fun PhotosSettingsScreen(onBack: () -> Unit) {
             }
             if (cameras.isEmpty() || cameras.any { it.jpegR.isNotEmpty() }) row { shapes ->
                 SettingsSwitchRow(shapes, R.drawable.ic_hdr_on, stringResource(R.string.label_setting_ultra_hdr), settings.ultraHdr, { scope.launch { preferences.setUltraHdr(it) } }, stringResource(R.string.desc_setting_ultra_hdr))
+            }
+            if (cameras.isEmpty() || cameras.any { it.raw != null }) row { shapes ->
+                SettingsSwitchRow(
+                    shapes, R.drawable.ic_tune, stringResource(R.string.label_setting_own_processing), settings.ownProcessing,
+                    { scope.launch { preferences.setOwnProcessing(it) } }, stringResource(R.string.desc_setting_own_processing),
+                )
             }
             if (cameras.isEmpty() || cameras.any { it.front }) row { shapes ->
                 SettingsSwitchRow(shapes, R.drawable.ic_flip, stringResource(R.string.label_setting_mirror), settings.mirror, { scope.launch { preferences.setMirror(it) } })

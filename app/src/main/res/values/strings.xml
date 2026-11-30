@@ -177,6 +177,8 @@
     <string name="label_setting_motion_photo">Motion photo</string>
     <string name="label_setting_ultra_hdr">Ultra HDR</string>
     <string name="desc_setting_ultra_hdr">Turn off if photos look too bright in your gallery app</string>
+    <string name="label_setting_own_processing">Own processing</string>
+    <string name="desc_setting_own_processing">Photos built from a series of frames. Slower, still in testing</string>
     <string name="label_setting_mirror">Mirror selfies</string>
     <string name="label_setting_shutter_sound">Shutter sound</string>
     <string name="label_setting_qr">QR codes</string>

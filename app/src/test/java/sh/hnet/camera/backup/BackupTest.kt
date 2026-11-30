@@ -14,7 +14,7 @@ import sh.hnet.camera.capabilities.model.Aspect
 class BackupTest {
     private val changed = CameraSettings(
         aspect = Aspect.SQUARE, ultraHdr = false, hdrVideo = false, location = true, grid = Grid.QUARTERS, level = true, videoUhd = false, videoFps = 60,
-        timerFlash = true, volumeKeys = VolumeKeys.ZOOM, qrCodes = false, motionPhoto = MotionPhoto.ON, mirror = true, shutterSound = false, videoHevc = false, nightSuggestion = false,
+        timerFlash = true, volumeKeys = VolumeKeys.ZOOM, qrCodes = false, ownProcessing = true, motionPhoto = MotionPhoto.ON, mirror = true, shutterSound = false, videoHevc = false, nightSuggestion = false,
         proIso = 400, proShutterNs = 8_000_000_000L, proEvThirds = -2, proFocusDiopters = 2.0, proKelvin = 5600, proHistogram = false, proPeaking = false, rawMode = RawMode.MP50,
     )
 

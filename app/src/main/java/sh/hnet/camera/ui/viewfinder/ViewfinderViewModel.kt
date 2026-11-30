@@ -536,8 +536,9 @@ class ViewfinderViewModel(app: Application) : AndroidViewModel(app) {
         // Nor a DNG for another app (SPEC §15.3); the raw stream of the zoom's lens
         // In Pro only (owner, 25 Nov 2026): the DNG beside each photo, or 50 MP alone
         val raw = capture == null && ui.mode == Mode.PRO && settings.rawMode == RawMode.RAW
-        // Photo's own processing (LOGIKA §38): the raw stream of the zoom's lens, as the DNG's in Pro; not for another app (its photo is the camera's)
-        val processing = capture == null && ui.mode == Mode.PHOTO
+        // Photo's own processing (LOGIKA §38) where chosen: the raw stream of the zoom's lens, as the DNG's in Pro; not for another app (its photo is the
+        // camera's)
+        val processing = capture == null && ui.mode == Mode.PHOTO && settings.ownProcessing
         return camera?.let {
             val rawLens = if (raw || processing) rawLensPick ?: it.zoom.lensAt(ui.zoom) else null
             val raw50 = capture == null && ui.mode == Mode.PRO && settings.rawMode == RawMode.MP50 && it.fiftyMp
@@ -1119,7 +1120,7 @@ class ViewfinderViewModel(app: Application) : AndroidViewModel(app) {
     private fun toldRawLens(): String? {
         if (_entry.value is Entry.Capture) return null
         val dng = _ui.value.settings.rawMode == RawMode.RAW && _ui.value.mode == Mode.PRO
-        val processing = _ui.value.mode == Mode.PHOTO
+        val processing = _ui.value.mode == Mode.PHOTO && _ui.value.settings.ownProcessing
         if (!dng && !processing) return null
         return _shown.value?.takeIf { it.raw || it.processing }?.rawLens
     }
@@ -1674,6 +1675,7 @@ class ViewfinderViewModel(app: Application) : AndroidViewModel(app) {
         val photoMode = ui.mode == Mode.PHOTO && _entry.value !is Entry.Capture
         val notOwn = when {
             !photoMode -> null
+            !ui.settings.ownProcessing -> "own processing off"
             screenFlash -> "screen flash"
             !engineState.value.processing -> "session without raw"
             else -> processor.unavailable()

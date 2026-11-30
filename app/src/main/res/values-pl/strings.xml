@@ -176,6 +176,8 @@
     <string name="label_setting_motion_photo">Zdjęcie ruchome</string>
     <string name="label_setting_ultra_hdr">Ultra HDR</string>
     <string name="desc_setting_ultra_hdr">Wyłącz, jeśli galeria wyświetla zdjęcia zbyt jasno</string>
+    <string name="label_setting_own_processing">Własne przetwarzanie</string>
+    <string name="desc_setting_own_processing">Zdjęcia składane z serii klatek. Działa wolniej, w fazie testów</string>
     <string name="label_setting_mirror">Selfie jak w lustrze</string>
     <string name="label_setting_shutter_sound">Dźwięk migawki</string>
     <string name="label_setting_qr">Kody QR</string>

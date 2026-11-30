@@ -57,6 +57,7 @@ data class BackupSettings(
     /** `SHUTTER`, `ZOOM`, `VOLUME`. */
     val volumeKeys: String? = null,
     val qrCodes: Boolean? = null,
+    val ownProcessing: Boolean? = null,
     /** `OFF`, `AUTO`, `ON`. */
     val motionPhoto: String? = null,
     val mirror: Boolean? = null,
@@ -88,6 +89,7 @@ data class BackupSettings(
         timerFlash = timerFlash ?: current.timerFlash,
         volumeKeys = volumeKeys?.let { name -> VolumeKeys.entries.firstOrNull { it.name == name } } ?: current.volumeKeys,
         qrCodes = qrCodes ?: current.qrCodes,
+        ownProcessing = ownProcessing ?: current.ownProcessing,
         motionPhoto = motionPhoto?.let { name -> MotionPhoto.entries.firstOrNull { it.name == name } } ?: current.motionPhoto,
         mirror = mirror ?: current.mirror,
         shutterSound = shutterSound ?: current.shutterSound,
@@ -141,6 +143,7 @@ data class BackupSettings(
             timerFlash = settings.timerFlash,
             volumeKeys = settings.volumeKeys.name,
             qrCodes = settings.qrCodes,
+            ownProcessing = settings.ownProcessing,
             motionPhoto = settings.motionPhoto.name,
             mirror = settings.mirror,
             shutterSound = settings.shutterSound,

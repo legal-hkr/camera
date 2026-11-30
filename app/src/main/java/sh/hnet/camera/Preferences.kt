@@ -44,6 +44,11 @@ data class CameraSettings(
     val volumeKeys: VolumeKeys = VolumeKeys.SHUTTER,
     /** QR codes recognized in Photo mode (Settings › Photos). */
     val qrCodes: Boolean = true,
+    /**
+     * Photo's own processing (LOGIKA §38: a series developed by the app, Settings › Photos). Off unless chosen (owner, 30 Nov 2026: colors and
+     * shake still go wrong and it takes long); off, Photo's sessions have no raw stream and every photo is the camera's own.
+     */
+    val ownProcessing: Boolean = false,
     /** Off unless chosen (D30, 26 Nov 2026): with it a session may lack the raw stream of Photo's own processing. */
     val motionPhoto: MotionPhoto = MotionPhoto.OFF,
     /** Front camera photos saved as the preview shows them, mirrored (Settings › Photos). */
@@ -91,6 +96,7 @@ class Preferences(private val context: Context) {
         timerFlash = this[TIMER_FLASH] ?: false,
         volumeKeys = this[VOLUME_KEYS]?.let { name -> VolumeKeys.entries.firstOrNull { it.name == name } } ?: VolumeKeys.SHUTTER,
         qrCodes = this[QR_CODES] ?: true,
+        ownProcessing = this[OWN_PROCESSING] ?: false,
         motionPhoto = this[MOTION_PHOTO]?.let { name -> MotionPhoto.entries.firstOrNull { it.name == name } } ?: MotionPhoto.OFF,
         mirror = this[MIRROR] ?: false,
         shutterSound = this[SHUTTER_SOUND] ?: true,
@@ -117,6 +123,7 @@ class Preferences(private val context: Context) {
     suspend fun setTimerFlash(value: Boolean) = context.settings.edit { it[TIMER_FLASH] = value }
     suspend fun setVolumeKeys(value: VolumeKeys) = context.settings.edit { it[VOLUME_KEYS] = value.name }
     suspend fun setQrCodes(value: Boolean) = context.settings.edit { it[QR_CODES] = value }
+    suspend fun setOwnProcessing(value: Boolean) = context.settings.edit { it[OWN_PROCESSING] = value }
     suspend fun setMotionPhoto(value: MotionPhoto) = context.settings.edit { it[MOTION_PHOTO] = value.name }
     suspend fun setMirror(value: Boolean) = context.settings.edit { it[MIRROR] = value }
     suspend fun setShutterSound(value: Boolean) = context.settings.edit { it[SHUTTER_SOUND] = value }
@@ -159,6 +166,7 @@ class Preferences(private val context: Context) {
             p[TIMER_FLASH] = restored.timerFlash
             p[VOLUME_KEYS] = restored.volumeKeys.name
             p[QR_CODES] = restored.qrCodes
+            p[OWN_PROCESSING] = restored.ownProcessing
             p[MOTION_PHOTO] = restored.motionPhoto.name
             p[MIRROR] = restored.mirror
             p[SHUTTER_SOUND] = restored.shutterSound
@@ -190,6 +198,7 @@ class Preferences(private val context: Context) {
         val TIMER_FLASH = booleanPreferencesKey("timer_flash")
         val VOLUME_KEYS = stringPreferencesKey("volume_keys")
         val QR_CODES = booleanPreferencesKey("qr_codes")
+        val OWN_PROCESSING = booleanPreferencesKey("own_processing")
         val MOTION_PHOTO = stringPreferencesKey("motion_photo")
         val MIRROR = booleanPreferencesKey("mirror")
         val SHUTTER_SOUND = booleanPreferencesKey("shutter_sound")
