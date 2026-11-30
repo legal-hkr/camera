@@ -18,7 +18,7 @@ import kotlin.math.sqrt
  * camera told no turn). [zoom]: how much narrower than the developed picture the photo is expected to be (the zoom over the raw frames' lens; the phone's
  * own photo is a little narrower still – 14.6 % at 1× on the Pixel – which the search finds).
  */
-class GuideImage(val width: Int, val height: Int, val rgb: ByteArray, val zoom: Double = 1.0, val subsample: Int = 2) {
+class GuideImage(val width: Int, val height: Int, val rgb: ByteArray, val zoom: Double = 1.0, val subsample: Int = 2, val gain: GuideGain? = null) {
     /** A channel's value (0..1) at a pixel. */
     fun at(x: Int, y: Int, c: Int): Float = (rgb[(y * width + x) * 3 + c].toInt() and 0xff) / 255f
 
@@ -41,14 +41,62 @@ class GuideImage(val width: Int, val height: Int, val rgb: ByteArray, val zoom: 
          * decoded, in sRGB – the Pixel's photos are Display P3, read as sRGB their colors lost saturation), [subsample] the decoder's reduction. Kept as
          * bytes: at half the photo's size floats took 38 MB.
          */
-        fun fromRgba(bytes: ByteArray, width: Int, height: Int, zoom: Double = 1.0, subsample: Int = 2): GuideImage {
+        fun fromRgba(bytes: ByteArray, width: Int, height: Int, zoom: Double = 1.0, subsample: Int = 2, gain: GuideGain? = null): GuideImage {
             val rgb = ByteArray(width * height * 3)
             for (i in 0 until width * height) {
                 rgb[i * 3] = bytes[i * 4]
                 rgb[i * 3 + 1] = bytes[i * 4 + 1]
                 rgb[i * 3 + 2] = bytes[i * 4 + 2]
             }
-            return GuideImage(width, height, rgb, zoom, subsample)
+            return GuideImage(width, height, rgb, zoom, subsample, gain)
+        }
+    }
+}
+
+/**
+ * The photo's Ultra HDR gain map (D46): one value a pixel ([values], [width] × [height], covering the whole photo as it lies in the [GuideImage]), each
+ * the log2 boost between [minStops] and [maxStops] by the value raised to the map's [gamma] (ISO 21496-1 / Android's `Gainmap`).
+ */
+class GuideGain(val width: Int, val height: Int, val values: ByteArray, val minStops: Float, val maxStops: Float, val gamma: Float) {
+    // Each stored value's boost in stops, once (the sampling reads millions): log2 boost = mix(log2 min, log2 max, value^gamma), as Android's Gainmap
+    private val stops = FloatArray(256) { minStops + (maxStops - minStops) * (it / 255.0).pow(gamma.toDouble()).toFloat() }
+
+    /** The boost in stops at a pixel. */
+    fun stopsAt(x: Int, y: Int): Float = stops[values[y * width + x].toInt() and 0xff]
+
+    companion object {
+        /**
+         * From a decoded photo's `Gainmap` (its first channel: the Pixel writes one), turned by [quarterTurns] counterclockwise quarter turns as the
+         * photo was; null when it can't be read.
+         */
+        fun from(gainmap: android.graphics.Gainmap, quarterTurns: Int = 0): GuideGain? {
+            // A map that takes an HDR base down to SDR (possible from Android 16) isn't the scene's boost
+            if (android.os.Build.VERSION.SDK_INT >= 36 && gainmap.gainmapDirection != android.graphics.Gainmap.GAINMAP_DIRECTION_SDR_TO_HDR) return null
+            val contents = gainmap.gainmapContents
+            val w = contents.width
+            val h = contents.height
+            val pixels = IntArray(w * h)
+            contents.getPixels(pixels, 0, w, 0, 0, w, h)
+            // One channel (ALPHA_8): the value is the alpha; three: their first
+            val alpha = contents.config == android.graphics.Bitmap.Config.ALPHA_8
+            var values = ByteArray(w * h) { (if (alpha) pixels[it] ushr 24 else (pixels[it] shr 16) and 0xff).toByte() }
+            var cw = w
+            var ch = h
+            repeat(((quarterTurns % 4) + 4) % 4) {
+                // One counterclockwise quarter turn: (x, y) to (y, w − 1 − x)
+                val turned = ByteArray(cw * ch)
+                for (y in 0 until ch) for (x in 0 until cw) turned[(cw - 1 - x) * ch + y] = values[y * cw + x]
+                values = turned
+                val t = cw
+                cw = ch
+                ch = t
+            }
+            val ratioMin = gainmap.ratioMin[0]
+            val ratioMax = gainmap.ratioMax[0]
+            val gamma = gainmap.gamma[0]
+            // Broken metadata (zero, negative, not a number) would make the whole fitted map garbage: no map then
+            if (!(ratioMin > 0f && ratioMin.isFinite() && ratioMax > 0f && ratioMax.isFinite() && gamma > 0f && gamma.isFinite())) return null
+            return GuideGain(cw, ch, values, log2(ratioMin), log2(ratioMax), gamma)
         }
     }
 }
@@ -126,6 +174,47 @@ internal object Guided {
         fun lightness(w: Int, h: Int): Sampled {
             val values = FloatArray(w * h)
             val inside = cells(w, h) { i, mean -> values[i] = lightnessOf(mean[0], mean[1], mean[2]) }
+            return Sampled(w, h, values, inside)
+        }
+
+        /**
+         * The photo's gain map (stops) on a [w] × [h] grid over our picture, each cell the mean of k × k bilinear samples over its area (as the photo's
+         * colors); null without a map.
+         */
+        fun gain(w: Int, h: Int): Sampled? {
+            val map = guide.gain ?: return null
+            val values = FloatArray(w * h)
+            val f = guide.subsample.toDouble()
+            val stepX = scale * fullWidth / w / f
+            val stepY = scale * fullHeight / h / f
+            val kx = kotlin.math.ceil(stepX).toInt().coerceAtLeast(1)
+            val ky = kotlin.math.ceil(stepY).toInt().coerceAtLeast(1)
+            // The map covers the whole photo: a guide pixel's center to the map's
+            val sx = map.width.toDouble() / guide.width
+            val sy = map.height.toDouble() / guide.height
+            val inside = BooleanArray(w * h)
+            Stats.parallel(h) { v ->
+                val gy = ((v + 0.5) * fullHeight / h - fullHeight / 2.0) * scale / f + (guide.height / 2.0 + ty / f) - 0.5
+                if (gy - stepY / 2 < -0.5 || gy + stepY / 2 > guide.height - 0.5) return@parallel
+                for (u in 0 until w) {
+                    val gx = ((u + 0.5) * fullWidth / w - fullWidth / 2.0) * scale / f + (guide.width / 2.0 + tx / f) - 0.5
+                    if (gx - stepX / 2 < -0.5 || gx + stepX / 2 > guide.width - 0.5) continue
+                    var sum = 0f
+                    for (b in 0 until ky) for (a in 0 until kx) {
+                        val mx = ((gx + ((a + 0.5) / kx - 0.5) * stepX) + 0.5) * sx - 0.5
+                        val my = ((gy + ((b + 0.5) / ky - 0.5) * stepY) + 0.5) * sy - 0.5
+                        val x0 = floor(mx).toInt().coerceIn(0, map.width - 1)
+                        val y0 = floor(my).toInt().coerceIn(0, map.height - 1)
+                        val x1 = min(x0 + 1, map.width - 1)
+                        val y1 = min(y0 + 1, map.height - 1)
+                        val fx = (mx - x0).toFloat().coerceIn(0f, 1f)
+                        val fy = (my - y0).toFloat().coerceIn(0f, 1f)
+                        sum += (map.stopsAt(x0, y0) * (1 - fx) + map.stopsAt(x1, y0) * fx) * (1 - fy) + (map.stopsAt(x0, y1) * (1 - fx) + map.stopsAt(x1, y1) * fx) * fy
+                    }
+                    values[v * w + u] = sum / (kx * ky)
+                    inside[v * w + u] = true
+                }
+            }
             return Sampled(w, h, values, inside)
         }
 
@@ -209,18 +298,31 @@ internal object Guided {
             lp[count] = log2(max(p, FLOOR.toDouble())).toFloat()
             count++
         }
+        val (x, y) = quantileKnots(lo, lp, count) ?: return null
+        val m = x.size
+        // Beyond the knots the end slopes go on: the darkest bins' slope below, the brightest's (not falling) above
+        val low = (y[min(3, m - 1)] - y[0]) / max(x[min(3, m - 1)] - x[0], 1e-3f)
+        val high = max((y[m - 1] - y[m - 4]) / max(x[m - 1] - x[m - 4], 1e-3f), 0f)
+        return Curve(x, y, low, high)
+    }
+
+    /**
+     * The knots of a curve from [ours] to [other] (the first [count] of each): [ours]' 64 quantile bins, in each the median of both, the other's lightly
+     * smoothed over neighboring bins and made non-decreasing (the prototype's `curve.fit` and `gain_fit`). Null with too few values or bins.
+     */
+    private fun quantileKnots(ours: FloatArray, other: FloatArray, count: Int): Pair<FloatArray, FloatArray>? {
         if (count < CURVE_BINS * 20) return null
         // Ours sorted, the photo's values following: each bin a run of the sorted values
         // By our value, ties by place (a stable sort's order), as keys of the value's sortable bits and the index – no boxed index per place
         val keys = LongArray(count) { i ->
-            val bits = java.lang.Float.floatToIntBits(lo[i])
+            val bits = java.lang.Float.floatToIntBits(ours[i])
             // Negative floats' magnitude bits turned round, so the signed integers order as the floats do
             val sortable = if (bits < 0) bits xor Int.MAX_VALUE else bits
             (sortable.toLong() shl 32) or i.toLong()
         }.also { it.sort() }
         val order = IntArray(count) { (keys[it] and 0xffffffffL).toInt() }
-        val sortedO = FloatArray(count) { lo[order[it]] }
-        val sortedP = FloatArray(count) { lp[order[it]] }
+        val sortedO = FloatArray(count) { ours[order[it]] }
+        val sortedP = FloatArray(count) { other[order[it]] }
         val edges = DoubleArray(CURVE_BINS + 1) { percentileSorted(sortedO, it * 100.0 / CURVE_BINS) }
         val xs = ArrayList<Double>()
         val ys = ArrayList<Double>()
@@ -238,12 +340,29 @@ internal object Guided {
         val padded = DoubleArray(m + 4) { ys[(it - 2).coerceIn(0, m - 1)] }
         val smoothed = DoubleArray(m) { i -> (padded[i] + 2 * padded[i + 1] + 3 * padded[i + 2] + 2 * padded[i + 3] + padded[i + 4]) / 9 }
         for (i in 1 until m) smoothed[i] = max(smoothed[i], smoothed[i - 1])
-        val x = FloatArray(m) { xs[it].toFloat() }
-        val y = FloatArray(m) { smoothed[it].toFloat() }
-        // Beyond the knots the end slopes go on: the darkest bins' slope below, the brightest's (not falling) above
-        val low = (y[min(3, m - 1)] - y[0]) / max(x[min(3, m - 1)] - x[0], 1e-3f)
-        val high = max((y[m - 1] - y[m - 4]) / max(x[m - 1] - x[m - 4], 1e-3f), 0f)
-        return Curve(x, y, low, high)
+        return FloatArray(m) { xs[it].toFloat() } to FloatArray(m) { smoothed[it].toFloat() }
+    }
+
+    /**
+     * D46: the prototype's `curve.gain_fit` – our linear small copy's luminance (log2, quantile bins over the places inside the photo) to the photo's
+     * gain map ([sampled] in stops, as [Placement.gain]), as our map's value (the stops over [maxStops], 0..1): the medians, lightly smoothed,
+     * non-decreasing, held at the ends. Null with too few places or bins.
+     */
+    fun fitGain(linear: FloatArray, sampled: Sampled, maxStops: Float): Curve? {
+        val inside = erode(sampled.inside, sampled.width, sampled.height, 2)
+        val n = inside.size
+        val lo = FloatArray(n)
+        val gv = FloatArray(n)
+        var count = 0
+        for (i in 0 until n) {
+            if (!inside[i]) continue
+            lo[count] = log2(max(luma(linear, i), FLOOR.toDouble())).toFloat()
+            gv[count] = sampled.rgb[i] / maxStops
+            count++
+        }
+        val knots = quantileKnots(lo, gv, count) ?: return null
+        val y = FloatArray(knots.second.size) { knots.second[it].coerceIn(0f, 1f) }
+        return Curve(knots.first, y, 0f, 0f)
     }
 
     /**

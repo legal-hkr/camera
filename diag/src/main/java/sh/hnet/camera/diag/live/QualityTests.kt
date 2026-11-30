@@ -62,6 +62,7 @@ import sh.hnet.camera.diag.R
 import sh.hnet.camera.processing.Developed
 import sh.hnet.camera.processing.Developer
 import sh.hnet.camera.processing.FrameMeta
+import sh.hnet.camera.processing.GuideGain
 import sh.hnet.camera.processing.GuideImage
 import sh.hnet.camera.processing.from
 
@@ -672,6 +673,8 @@ class QualityTests(context: Context, private val preview: PreviewHost) {
         val decoded = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size, BitmapFactory.Options().apply { inSampleSize = 2; inPreferredColorSpace = ColorSpace.get(ColorSpace.Named.SRGB) }) ?: return null
         val exif = ExifInterface(ByteArrayInputStream(jpeg)).getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
         val turned = exif == ExifInterface.ORIENTATION_NORMAL || exif == ExifInterface.ORIENTATION_UNDEFINED
+        // D46: the photo's gain map, turned as the photo is about to be (read before: the decoded bitmap goes once turned)
+        val gain = decoded.gainmap?.let { runCatching { GuideGain.from(it, quarterTurns = if (turned) sensorOrientation / 90 else 0) }.getOrNull() }
         val bitmap = if (turned && sensorOrientation % 360 != 0) {
             Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, Matrix().apply { postRotate(-sensorOrientation.toFloat()) }, false).also { if (it !== decoded) decoded.recycle() }
         } else {
@@ -679,7 +682,7 @@ class QualityTests(context: Context, private val preview: PreviewHost) {
         }
         // The bytes as decoded, in sRGB (the camera's photo is Display P3: read as sRGB its colors lost saturation)
         val bytes = ByteBuffer.allocate(bitmap.byteCount).also { bitmap.copyPixelsToBuffer(it) }.array()
-        GuideImage.fromRgba(bytes, bitmap.width, bitmap.height, subsample = 2).also { bitmap.recycle() }
+        GuideImage.fromRgba(bytes, bitmap.width, bitmap.height, subsample = 2, gain = gain).also { bitmap.recycle() }
     }.getOrNull()
 
     /** Why a RAW frame can't be described for the development (what [FrameMeta.from] needs): the size, the color filter, the neutral point. */

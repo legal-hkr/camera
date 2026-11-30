@@ -826,6 +826,7 @@ void main() {
     /** The phone's look's programs, compiled with the warm-up (it develops without a photo of the phone). */
     val PHONE_PROGRAMS: List<String> get() = listOf(
         PHONE_LOG, PHONE_BASE, PHONE_CURVE, PHONE_APPLY, DETAIL_LIGHTNESS, DETAIL_SQUARE, DETAIL_COLLAPSE, DETAIL_FINISH, pyrDown("r32f"), boxDirect("r32f"),
+        GAIN_FROM_SCENE, DOWN_MEAN_SINGLE,
     )
 
     /**
@@ -1338,6 +1339,43 @@ void main() {
     float luminance = sum / 16.0;
     float stops = min(a * luminance + b * luminance * luminance, maxStops);
     float g = floor(clamp(stops / maxStops, 0.0, 1.0) * 255.0 + 0.5) / 255.0;
+    imageStore(dst, p, vec4(g, g, g, 1.0));
+}
+"""
+
+    /**
+     * D46: the gain map from the scene – each block's linear luminance (a quarter-size mean, at the highlights' [gain]) through the curve fitted to the
+     * phone's own map (log2 luminance to the map's value, linear between the knots, held at the ends), as 8 bits.
+     */
+    const val GAIN_FROM_SCENE = HEAD + GRID + """
+layout(binding = 0) uniform sampler2D scene;
+layout(rgba8, binding = 0) writeonly uniform highp image2D dst;
+uniform ivec2 outSize;
+uniform float gain;
+uniform float knotX[64];
+uniform float knotY[64];
+uniform int knots;
+uniform float floorLevel;
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= outSize.x || p.y >= outSize.y) return;
+    float l = log2(max(texelFetch(scene, p, 0).r * gain, floorLevel));
+    float v;
+    if (l <= knotX[0]) {
+        v = knotY[0];
+    } else if (l >= knotX[knots - 1]) {
+        v = knotY[knots - 1];
+    } else {
+        int lo = 0;
+        int hi = knots - 1;
+        while (hi - lo > 1) {
+            int mid = (lo + hi) / 2;
+            if (knotX[mid] <= l) lo = mid; else hi = mid;
+        }
+        float span = knotX[hi] - knotX[lo];
+        v = span > 0.0 ? mix(knotY[lo], knotY[hi], (l - knotX[lo]) / span) : knotY[lo];
+    }
+    float g = floor(clamp(v, 0.0, 1.0) * 255.0 + 0.5) / 255.0;
     imageStore(dst, p, vec4(g, g, g, 1.0));
 }
 """

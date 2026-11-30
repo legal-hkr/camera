@@ -38,6 +38,7 @@ import sh.hnet.camera.capabilities.model.PixelSize
 import sh.hnet.camera.processing.Developed
 import sh.hnet.camera.processing.Developer
 import sh.hnet.camera.processing.FrameMeta
+import sh.hnet.camera.processing.GuideGain
 import sh.hnet.camera.processing.GuideImage
 import sh.hnet.camera.processing.Look
 
@@ -146,6 +147,11 @@ class PhotoProcessor(private val context: Context) {
                 note = "own ${into.frames}/${into.capacity}" + (if (developed.fallback) ", reference only" else "") + ", $colors, ${(developed.timesMs.values.sum() / 100).toInt() / 10.0} s"
                 progress(DEVELOPING)
                 val (bytes, size) = encode(developed, taken, orientation, mirror)
+                // D48: the pair for learning the camera's look offline; never at the photo's cost
+                developed.pair?.let { pair ->
+                    val name = "PAIR_" + DateTimeFormatter.ofPattern("yyyyMMdd_HHmmssSSS", Locale.ROOT).format(Instant.ofEpochMilli(takenAt).atZone(ZoneId.systemDefault()))
+                    runCatching { PairStore.save(context, pair, name) }.onFailure { Log.w(TAG, "Pair not saved: ${it.javaClass.simpleName}") }
+                }
                 progress(1f)
                 Processed(bytes, size, exif(taken, orientation, takenAt, size) + listOfNotNull(note?.let { ExifInterface.TAG_USER_COMMENT to it }))
             } catch (e: Throwable) {
@@ -224,7 +230,8 @@ class PhotoProcessor(private val context: Context) {
             val w = bitmap.width
             val h = bitmap.height
             val bytes = ByteBuffer.allocate(bitmap.byteCount).also { bitmap.copyPixelsToBuffer(it) }.array()
-            GuideImage.fromRgba(bytes, w, h, zoom, GUIDE_SUBSAMPLE)
+            // D46: its gain map too (the decoder reads it with the photo), the scene's boost our map follows; one that can't be read leaves the photo
+            GuideImage.fromRgba(bytes, w, h, zoom, GUIDE_SUBSAMPLE, bitmap.gainmap?.let { runCatching { GuideGain.from(it) }.getOrNull() })
         } finally {
             bitmap.recycle()
         }

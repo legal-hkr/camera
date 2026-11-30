@@ -42,10 +42,21 @@ class Developed(
     var unguided: ByteBuffer? = null
         internal set
 
+    /** What the phone's photo was matched by and on, for learning its look offline (D48); null without the photo. */
+    var pair: PhonePair? = null
+        internal set
+
     /** With the phone's tones and colors but before its detail (8 bits, as [rgba]), when our own development was asked for too. */
     var beforeDetail: ByteBuffer? = null
         internal set
 }
+
+/**
+ * D48: one photo's pair for learning the phone's look offline – our linear picture (RGB at the highlights' gain, [width] × [height], a sixteenth of the
+ * picture's size) and the phone's photo on the same grid (sRGB 0..1, [inside] where it covers ours), with what the development fitted to it and the
+ * scene's numbers ([numbers]: names to values or lists of values).
+ */
+class PhonePair(val width: Int, val height: Int, val linear: FloatArray, val photo: FloatArray, val inside: BooleanArray, val numbers: Map<String, Any>)
 
 /**
  * An Ultra HDR gain map (ISO 21496-1 / Android's `Gainmap`): [values] one byte per pixel, [width] × [height] (a quarter of the picture), encoded as
@@ -316,6 +327,10 @@ private class Pass(
 ) {
     private val times = LinkedHashMap<String, Double>()
     private var beforeDetail: ByteBuffer? = null
+
+    /** The phone's colors' and detail's fits, kept for the pair (D48). */
+    private var colorFit: Guided.Fit? = null
+    private var detailTables: FloatArray? = null
     private val stats = LinkedHashMap<String, Double>()
 
     /** The frame whose metadata the development takes: the series' reference once it is known. */
@@ -399,6 +414,8 @@ private class Pass(
             val fused = timed("fusionMs") { fuse(rgb, short, ratio) }
             timed("curveMs") { fused.use { curve(it, blackPercentile) } }
         }
+        // D46: the scene's linear luminance of each 4 × 4 block kept for the gain map, read through the photo's gain curve at the end
+        val scene = tonedBy?.gain?.let { curve -> downMean(rgb, 4, luminance = true, format = GLES30.GL_R32F) to curve }
         val (display, noise) = timed("toneMs") { rgb.use { curve.use { c -> tone(it, short, c) } } }
         val developed = timed("finishMs") { finish(display, noise) }
         val finished = if (tonedBy == null) developed else timed("guideMs") { phoneLook(developed, tonedBy) }
@@ -409,7 +426,7 @@ private class Pass(
                     gpu.run(Shaders.TO_BYTES, cw, ch, samplers = listOf(f), images = listOf(it)) { ints("size", cw, ch) }
                     gpu.readRgba8(it)
                 }
-                rgba to gainMap(f)
+                rgba to (scene?.let { (blocks, curve) -> blocks.use { sceneGainMap(it, short, curve) } } ?: gainMap(f))
             }
         }
         mark("end")
@@ -419,6 +436,7 @@ private class Pass(
             it.guided = tonedBy != null
             it.unguided = unguided
             it.beforeDetail = beforeDetail
+            it.pair = tonedBy?.let { phone -> pair(phone, neutral) }
         }
     }
 
@@ -455,7 +473,46 @@ private class Pass(
     }
 
     /** The phone's photo placed on ours ([placement]), sampled on the small copy's grid ([small]), and the tone curve fitted to it. */
-    private class Phone(val placement: Guided.Placement, val small: Guided.Sampled, val curve: Guided.Curve)
+    private class Phone(val placement: Guided.Placement, val small: Guided.Sampled, val linear: FloatArray, val curve: Guided.Curve, val gain: Guided.Curve?)
+
+    /**
+     * D48: the photo's pair – our linear small copy and the phone's photo on it, both halved again (2 × 2 means; a cell inside only when all four are),
+     * with every fit and the scene's numbers.
+     */
+    private fun pair(phone: Phone, neutral: DoubleArray): PhonePair {
+        val sw = phone.small.width
+        val sh = phone.small.height
+        val w = sw / 2
+        val h = sh / 2
+        val linear = FloatArray(w * h * 3)
+        val photo = FloatArray(w * h * 3)
+        val inside = BooleanArray(w * h)
+        for (y in 0 until h) for (x in 0 until w) {
+            val i = y * w + x
+            var all = true
+            for (b in 0..1) for (a in 0..1) {
+                val j = (y * 2 + b) * sw + x * 2 + a
+                if (!phone.small.inside[j]) all = false
+                for (c in 0 until 3) {
+                    linear[i * 3 + c] += phone.linear[j * 3 + c] / 4
+                    photo[i * 3 + c] += phone.small.rgb[j * 3 + c] / 4
+                }
+            }
+            inside[i] = all
+        }
+        val numbers = LinkedHashMap<String, Any>()
+        numbers["iso"] = meta.iso
+        numbers["exposureNs"] = meta.exposureNs
+        numbers["neutral"] = neutral.toList()
+        numbers["noise"] = listOf(meta.noiseS, meta.noiseO)
+        numbers["frames"] = frames
+        numbers["stats"] = LinkedHashMap(stats)
+        numbers["curve"] = mapOf("x" to phone.curve.x.toList(), "y" to phone.curve.y.toList(), "lowSlope" to phone.curve.lowSlope, "highSlope" to phone.curve.highSlope)
+        phone.gain?.let { numbers["gain"] = mapOf("x" to it.x.toList(), "y" to it.y.toList()) }
+        colorFit?.let { numbers["colors"] = mapOf("lut" to it.lut.toList(), "light" to it.light.toList(), "gy" to it.gy, "gx" to it.gx) }
+        detailTables?.let { numbers["detail"] = it.toList() }
+        return PhonePair(w, h, linear, photo, inside, numbers)
+    }
 
     /**
      * D45 A: where the phone's photo lies on our picture (found on a provisional rendering of our linear small copy) and the tone curve from our linear
@@ -474,7 +531,10 @@ private class Pass(
         val sampled = placement.sample(sw, sh)
         val curve = Guided.fitCurve(linear, sampled) ?: return null
         stats["toneKnots"] = curve.x.size.toDouble()
-        return Phone(placement, sampled, curve)
+        // D46: the gain map's curve from the photo's own map, where it has one
+        val gain = placement.gain(sw, sh)?.let { Guided.fitGain(linear, it, look.gainMaxStops) }
+        gain?.let { stats["gainKnots"] = it.x.size.toDouble() }
+        return Phone(placement, sampled, linear, curve, gain)
     }
 
     /**
@@ -566,6 +626,7 @@ private class Pass(
         val sw = small.width
         val sh = small.height
         val fit = Guided.fitColor(small.use { gpu.read(it, 3) }, phone.small, sw, sh)
+        colorFit = fit
         mark("guide: colors")
         val lutTexture = gpu.texture(Guided.LUT * Guided.LUT, Guided.LUT, GLES30.GL_RGBA32F).also { t ->
             val data = ByteBuffer.allocateDirect(fit.lut.size / 3 * 16).order(ByteOrder.nativeOrder()).asFloatBuffer()
@@ -616,6 +677,7 @@ private class Pass(
             gpu.read(l, 1)
         }
         val tables = Guided.fitDetail(ours, phone.placement.lightness(cw, ch), cw, ch)
+        detailTables = tables
         val cells = Guided.L_CENTERS.size * Guided.A_CENTERS.size
         // Each octave's mean gain and the smallest (below 1: less detail than ours), for the report
         for (j in 0 until Guided.LEVELS) stats["detailGain$j"] = tables.copyOfRange(j * cells, (j + 1) * cells).average()
@@ -681,6 +743,29 @@ private class Pass(
         val data = ByteBuffer.allocateDirect(blurred.size * 4).order(ByteOrder.nativeOrder()).asFloatBuffer().put(blurred)
         gpu.upload(out, GLES30.GL_RED, GLES30.GL_FLOAT, data, alignment = 4)
         return out
+    }
+
+    /**
+     * D46: the Ultra HDR gain map from the scene, as the phone makes its own – each 4 × 4 block's linear luminance at the highlights' gain [short]
+     * ([scene]) through the curve fitted to the phone's map ([Shaders.GAIN_FROM_SCENE]): what is bright in the scene is boosted, not what the tones
+     * made bright in the SDR.
+     */
+    private fun sceneGainMap(scene: Texture, short: Double, curve: Guided.Curve): GainMap {
+        val w = scene.width
+        val h = scene.height
+        val out = gpu.texture(w, h, GLES30.GL_RGBA8)
+        return out.use {
+            gpu.run(Shaders.GAIN_FROM_SCENE, w, h, samplers = listOf(scene), images = listOf(it)) {
+                ints("outSize", w, h)
+                float("gain", short.toFloat())
+                floats("knotX", curve.x.copyOf(Guided.CURVE_BINS))
+                floats("knotY", curve.y.copyOf(Guided.CURVE_BINS))
+                int("knots", curve.x.size)
+                float("floorLevel", Guided.FLOOR)
+            }
+            val rgba = gpu.readRgba8(it)
+            GainMap(w, h, ByteArray(w * h) { i -> rgba.get(i * 4) }, look.gainMaxStops)
+        }
     }
 
     /** The Ultra HDR gain map of the finished SDR picture (a quarter of its size, one byte per pixel). */
@@ -852,9 +937,9 @@ private class Pass(
     }
 
     /** The mean of each [factor] × [factor] block: of the luminance of RGB, or of the first channel. */
-    private fun downMean(src: Texture, factor: Int, luminance: Boolean): Texture {
-        val out = gpu.texture(src.width / factor, src.height / factor, GLES30.GL_RGBA32F)
-        gpu.run(Shaders.DOWN_MEAN, out.width, out.height, samplers = listOf(src), images = listOf(out)) {
+    private fun downMean(src: Texture, factor: Int, luminance: Boolean, format: Int = GLES30.GL_RGBA32F): Texture {
+        val out = gpu.texture(src.width / factor, src.height / factor, format)
+        gpu.run(if (format == GLES30.GL_R32F) Shaders.DOWN_MEAN_SINGLE else Shaders.DOWN_MEAN, out.width, out.height, samplers = listOf(src), images = listOf(out)) {
             int("factor", factor)
             int("luminance", if (luminance) 1 else 0)
             ints("outSize", out.width, out.height)
