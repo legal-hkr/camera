@@ -327,6 +327,10 @@ private class Pass(
     private val keepUnguided: Boolean = false,
 ) {
     private val times = LinkedHashMap<String, Double>()
+
+    /** How long the photo's side of the detail's fit took on its own thread (D49, for the pair). */
+    @Volatile
+    private var detailPhotoMs = 0.0
     private var beforeDetail: ByteBuffer? = null
 
     /** The phone's colors' and detail's fits, kept for the pair (D48). */
@@ -522,6 +526,7 @@ private class Pass(
         detailTables?.let { numbers["detail"] = it.toList() }
         // D49: where the time went, step by step and inside the steps
         numbers["timesMs"] = LinkedHashMap(times)
+        numbers["detailPhotoMs"] = detailPhotoMs
         numbers["profileMs"] = LinkedHashMap(profile)
         return PhonePair(w, h, linear, photo, inside, numbers)
     }
@@ -549,7 +554,10 @@ private class Pass(
         // D49: the photo's L* on the detail's half-size grid and its octaves' amplitudes don't depend on our picture – prepared while the GPU tones
         // and finishes it (the grid as [downMean] makes our copy)
         val fit = 1 shl Guided.FIT_SHIFT
-        val detailPhoto = CompletableFuture.supplyAsync { Guided.detailPhoto(placement.lightness(rgb.width / fit, rgb.height / fit)) }
+        val detailPhoto = CompletableFuture.supplyAsync {
+            val start = System.nanoTime()
+            Guided.detailPhoto(placement.lightness(rgb.width / fit, rgb.height / fit)).also { detailPhotoMs = (System.nanoTime() - start) / 1e6 }
+        }
         return Phone(placement, sampled, linear, curve, gain, detailPhoto)
     }
 
@@ -710,11 +718,17 @@ private class Pass(
                 amplitudes[j] = square.use { gauss(it, Guided.AMPLITUDE_SIGMA) }
             }
             gpu.flush()
-            val tables = try {
-                Guided.fitDetail(ours, phone.detailPhoto.get())
+            // D49: how long the photo's side kept us waiting and how long our side took (CPU only; the GPU works meanwhile)
+            val waitStart = System.nanoTime()
+            val detailPhoto = try {
+                phone.detailPhoto.get()
             } catch (e: ExecutionException) {
                 throw e.cause ?: e
             }
+            val fitStart = System.nanoTime()
+            stats["detailWaitMs"] = (fitStart - waitStart) / 1e6
+            val tables = Guided.fitDetail(ours, detailPhoto)
+            stats["detailFitMs"] = (System.nanoTime() - fitStart) / 1e6
             detailTables = tables
             val cells = Guided.L_CENTERS.size * Guided.A_CENTERS.size
             // Each octave's mean gain and the smallest (below 1: less detail than ours), for the report
@@ -1265,23 +1279,20 @@ private class Pass(
 
         mark("finish: luma")
         val noise4 = noise.use { gauss(it, 4.0) }
-        val moments = gpu.texture(w, h, GLES30.GL_RGBA32F)
-        display.use { gpu.run(Shaders.LUMA_INPUT, w, h, samplers = listOf(it), images = listOf(moments)) { ints("size", w, h) } }
+        // D49: the luma's guided filter in two passes with their 5 × 5 boxes in shared memory (the moments and the boxes as full-size textures took
+        // six passes over 200 MB pictures)
         mark("finish: luma boxes")
-        val momentMeans = box(moments, 2, GLES30.GL_RGBA32F)
+        val groups = { n: Int -> (n + 15) / 16 }
         val coefficients = gpu.texture(w, h, GLES30.GL_RGBA16F)
-        momentMeans.use { m ->
-            gpu.run(Shaders.LUMA_COEFFICIENTS, w, h, samplers = listOf(m, noise4), images = listOf(coefficients)) {
-                float("edge", look.lumaEdge)
-                float("noisyAt", look.lumaNoise)
-                ints("size", w, h)
-            }
+        gpu.runGroups(Shaders.LUMA_GUIDED_COEFFICIENTS, groups(w), groups(h), samplers = listOf(display, noise4), images = listOf(coefficients)) {
+            float("edge", look.lumaEdge)
+            float("noisyAt", look.lumaNoise)
+            ints("size", w, h)
         }
-        val boxed = coefficients.use { box(it, 2, GLES30.GL_RGBA16F) }
         val luma = gpu.texture(w, h, GLES30.GL_R32F)
-        moments.use { m ->
-            boxed.use { b ->
-                gpu.run(Shaders.LUMA_DENOISE, w, h, samplers = listOf(m, b, noise4), images = listOf(luma)) {
+        display.use { d ->
+            coefficients.use { c ->
+                gpu.runGroups(Shaders.LUMA_GUIDED_DENOISE, groups(w), groups(h), samplers = listOf(d, c, noise4), images = listOf(luma)) {
                     float("noisyAt", look.lumaNoise)
                     float("strength", look.lumaDenoise)
                     ints("size", w, h)

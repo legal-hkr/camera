@@ -1,5 +1,7 @@
 package sh.hnet.camera.processing
 
+import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.exp
@@ -158,6 +160,8 @@ internal object Guided {
     /** Where the photo lies on our picture ([fullWidth] × [fullHeight]), as [place] found it. */
     class Placement internal constructor(
         private val guide: GuideImage, private val fullWidth: Int, private val fullHeight: Int, val scale: Double, private val tx: Double, private val ty: Double, val score: Double,
+        /** [scale] over the one the sizes and the zoom say (the camera's own crop of its photo). */
+        internal val relative: Double,
     ) {
         /**
          * The photo on a [w] × [h] grid over our picture: RGB (sRGB 0..1), each cell the mean over its whole area (k × k bilinear samples, k its size in
@@ -263,7 +267,16 @@ internal object Guided {
      * Where the photo lies on [ours] (a small copy, RGB [w] × [h], of a picture [fullWidth] × [fullHeight] – only its structure matters, not its tones);
      * null when the photo can't be matched to it.
      */
-    fun place(ours: FloatArray, w: Int, h: Int, fullWidth: Int, fullHeight: Int, guide: GuideImage): Placement? = Registration.place(ours, w, h, fullWidth, fullHeight, guide)
+    fun place(ours: FloatArray, w: Int, h: Int, fullWidth: Int, fullHeight: Int, guide: GuideImage): Placement? {
+        val key = String.format(Locale.ROOT, "%dx%d/%d %dx%d %.3f", guide.width, guide.height, guide.subsample, fullWidth, fullHeight, guide.zoom)
+        return Registration.place(ours, w, h, fullWidth, fullHeight, guide, lastScales[key])?.also { lastScales[key] = it.relative }
+    }
+
+    /**
+     * D49: the photo's scale against ours as last found, relative to what the sizes and the zoom say, by the sizes and zoom it was found for. The camera
+     * frames its photo the same way each time for a lens and zoom – only the hand moves it – so the next search starts there.
+     */
+    private val lastScales = ConcurrentHashMap<String, Double>()
 
     /**
      * Our linear small copy (RGB at the highlights' gain) shown for the registration: sRGB-encoded after a lift that brings its log-average to a mid-gray,
@@ -957,7 +970,7 @@ internal object Guided {
      * at 1× on the Pixel – and shifted by the hand between the two). The scale searched coarse to fine, the shift by phase correlation at each.
      */
     private object Registration {
-        fun place(ours: FloatArray, w: Int, h: Int, fullWidth: Int, fullHeight: Int, guide: GuideImage): Placement? {
+        fun place(ours: FloatArray, w: Int, h: Int, fullWidth: Int, fullHeight: Int, guide: GuideImage, remembered: Double? = null): Placement? {
             val gray = FloatArray(w * h) { luma(ours, it).toFloat() }
             // The search on a quarter of the photo's size, as it was tuned: each of our small pixels covers 8 × 8 of ours, which a finer photo's single
             // samples would alias (a lower peak)
@@ -969,12 +982,18 @@ internal object Guided {
             // shift on the full small copy, ±1.2 % (the half-size peak can sit a step or two off where people moved; a scale off by 0.2 % already moves
             // the corners by half a small pixel)
             val half = Search(gray, w, h, fullWidth, fullHeight, search, step = 2)
-            val coarse = half.best((0..40).map { base * (0.85 + it * 0.02) }) ?: return null
-            val fine = half.best((-5..5).map { coarse.scale + it * base * 0.004 }) ?: return null
-            val best = Search(gray, w, h, fullWidth, fullHeight, search, step = 1).best((-12..12).map { fine.scale + it * base * 0.001 }) ?: return null
+            fun around(center: Double) = half.best((-5..5).map { center + it * base * 0.004 })
+            // D49: from the scale last found for these sizes and zoom, unless its best lies at the edge of the ±2 % searched around it or is weaker
+            // than a clear match (the diag scenes' 0.16–0.61; the camera may have taken its photo with another lens) – then the whole range
+            val near = remembered?.let { r -> around(base * r)?.takeIf { it.score >= NEAR_SCORE && abs(it.scale - base * r) < base * 0.019 } }
+            val fine = near ?: around((half.best((0..40).map { base * (0.85 + it * 0.02) }) ?: return null).scale) ?: return null
+            // On the full small copy ±1.2 % in 0.4 % steps, then 0.1 % steps around the best (14 correlations where 25 found the same peak)
+            val full = Search(gray, w, h, fullWidth, fullHeight, search, step = 1)
+            val rough = full.best((-3..3).map { fine.scale + it * base * 0.004 }) ?: return null
+            val best = full.best((-3..3).map { rough.scale + it * base * 0.001 }) ?: return null
             // A weak or edge-of-range peak: not the same picture
             if (best.score < MIN_SCORE) return null
-            return Placement(guide, fullWidth, fullHeight, best.scale, best.tx, best.ty, best.score)
+            return Placement(guide, fullWidth, fullHeight, best.scale, best.tx, best.ty, best.score, best.scale / base)
         }
 
         private class Candidate(val scale: Double, val tx: Double, val ty: Double, val score: Double)
@@ -1095,6 +1114,9 @@ internal object Guided {
 
         /** Below this phase-correlation peak the two pictures aren't taken as the same scene (the guide is left out). */
         const val MIN_SCORE = 0.03
+
+        /** From this peak up a match near the scale last found is taken without searching the whole range. */
+        const val NEAR_SCORE = 0.1
     }
 
     /** A plain radix-2 FFT for the registration's squares. */

@@ -1206,31 +1206,45 @@ void main() {
 }
 """
 
-    /** The luma's guided filter inputs at full size: (y, y², 0, 0), y the display picture's luma (at least 1e-4). */
-    const val LUMA_INPUT = HEAD + GRID + """
+    /**
+     * The luma's guided filter coefficients with each pixel's own eps, (luma edge × how noisy + 0.001)² – noisy from the noise blurred by 4 px – from
+     * the 5 × 5 means of the luma and its square. D49: one pass, each 16 × 16 work group reading its piece of the luma with a 2-pixel border (mirrored
+     * at the picture's edges) into shared memory once and boxing it there, rows then columns, in the same order and precision as the separate passes
+     * before (the luma's moments, their box rows and columns as full-size textures, then the coefficients); the same coefficients to the bit.
+     */
+    const val LUMA_GUIDED_COEFFICIENTS = HEAD + """
+layout(local_size_x = 16, local_size_y = 16) in;
 layout(binding = 0) uniform sampler2D display;
-layout(rgba32f, binding = 0) writeonly uniform highp image2D dst;
-uniform ivec2 size;
-void main() {
-    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
-    if (p.x >= size.x || p.y >= size.y) return;
-    float y = max(dot(texelFetch(display, p, 0).rgb, LUMA), 1e-4);
-    imageStore(dst, p, vec4(y, y * y, 0.0, 0.0));
-}
-"""
-
-    /** The luma's guided filter coefficients with each pixel's own eps: (luma edge × how noisy + 0.001)²; noisy from the noise blurred by 4 px. */
-    const val LUMA_COEFFICIENTS = HEAD + GRID + """
-layout(binding = 0) uniform sampler2D moments;
 layout(binding = 1) uniform sampler2D noise4;
 layout(rgba16f, binding = 0) writeonly uniform highp image2D dst;
 uniform float edge;
 uniform float noisyAt;
 uniform ivec2 size;
+shared vec2 sMoments[20][20];
+shared vec2 sRows[20][16];
 void main() {
+    ivec2 origin = ivec2(gl_WorkGroupID.xy) * 16 - 2;
+    int index = int(gl_LocalInvocationIndex);
+    for (int k = index; k < 400; k += 256) {
+        ivec2 q = ivec2(mirror(origin.x + k % 20, size.x), mirror(origin.y + k / 20, size.y));
+        float y = max(dot(texelFetch(display, q, 0).rgb, LUMA), 1e-4);
+        sMoments[k / 20][k % 20] = vec2(y, y * y);
+    }
+    barrier();
+    for (int k = index; k < 320; k += 256) {
+        int r = k / 16;
+        int c = k % 16;
+        vec2 sum = vec2(0.0);
+        for (int d = 0; d < 5; d++) sum += sMoments[r][c + d];
+        sRows[r][c] = sum / 5.0;
+    }
+    barrier();
+    ivec2 local = ivec2(gl_LocalInvocationID.xy);
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
     if (p.x >= size.x || p.y >= size.y) return;
-    vec4 m = texelFetch(moments, p, 0);
+    vec2 sum = vec2(0.0);
+    for (int d = 0; d < 5; d++) sum += sRows[local.y + d][local.x];
+    vec2 m = sum / 5.0;
     float noisy = clamp(texelFetch(noise4, p, 0).r / noisyAt, 0.0, 1.0);
     float eps = (edge * noisy + 1e-3) * (edge * noisy + 1e-3);
     float variance = m.y - m.x * m.x;
@@ -1239,20 +1253,45 @@ void main() {
 }
 """
 
-    /** The luma smoothed where noisy: y + (guided − y) × noisy × strength. */
-    const val LUMA_DENOISE = HEAD + GRID + """
-layout(binding = 0) uniform sampler2D moments;
+    /**
+     * The luma smoothed where noisy, y + (guided − y) × noisy × strength, with the 5 × 5 means of [LUMA_GUIDED_COEFFICIENTS]' coefficients. D49: one
+     * pass, the box in shared memory as there and the luma read from the picture itself; the boxed coefficients stay full floats where the separate
+     * passes before kept half floats between the rows and the columns (the luma within 3e-4, one 8-bit level at most).
+     */
+    const val LUMA_GUIDED_DENOISE = HEAD + """
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(binding = 0) uniform sampler2D display;
 layout(binding = 1) uniform sampler2D coefficients;
 layout(binding = 2) uniform sampler2D noise4;
 layout(r32f, binding = 0) writeonly uniform highp image2D dst;
 uniform float noisyAt;
 uniform float strength;
 uniform ivec2 size;
+shared vec2 sCoefficients[20][20];
+shared vec2 sRows[20][16];
 void main() {
+    ivec2 origin = ivec2(gl_WorkGroupID.xy) * 16 - 2;
+    int index = int(gl_LocalInvocationIndex);
+    for (int k = index; k < 400; k += 256) {
+        ivec2 q = ivec2(mirror(origin.x + k % 20, size.x), mirror(origin.y + k / 20, size.y));
+        sCoefficients[k / 20][k % 20] = texelFetch(coefficients, q, 0).xy;
+    }
+    barrier();
+    for (int k = index; k < 320; k += 256) {
+        int r = k / 16;
+        int c = k % 16;
+        vec2 sum = vec2(0.0);
+        for (int d = 0; d < 5; d++) sum += sCoefficients[r][c + d];
+        sRows[r][c] = sum / 5.0;
+    }
+    barrier();
+    ivec2 local = ivec2(gl_LocalInvocationID.xy);
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
     if (p.x >= size.x || p.y >= size.y) return;
-    float y = texelFetch(moments, p, 0).r;
-    vec4 ab = texelFetch(coefficients, p, 0);
+    vec2 sum = vec2(0.0);
+    for (int d = 0; d < 5; d++) sum += sRows[local.y + d][local.x];
+    vec2 ab = sum / 5.0;
+    float y = max(dot(texelFetch(display, p, 0).rgb, LUMA), 1e-4);
     float noisy = clamp(texelFetch(noise4, p, 0).r / noisyAt, 0.0, 1.0);
     imageStore(dst, p, vec4(y + (ab.x * y + ab.y - y) * noisy * strength, 0.0, 0.0, 0.0));
 }
