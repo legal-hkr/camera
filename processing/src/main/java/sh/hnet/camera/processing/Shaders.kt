@@ -1488,17 +1488,18 @@ void main() {
 }
 """
 
-    /** Each row's sum (one invocation per row), into a one-pixel-wide column. */
+    /** Each row's sum of [size] texels from [origin] on (one invocation per row), into a one-pixel-wide column. */
     const val ROW_SUM = HEAD + """
 layout(local_size_x = 64) in;
 layout(binding = 0) uniform sampler2D src;
 layout(r32f, binding = 0) writeonly uniform highp image2D dst;
 uniform ivec2 size;
+uniform ivec2 origin;
 void main() {
     int y = int(gl_GlobalInvocationID.x);
     if (y >= size.y) return;
     float sum = 0.0;
-    for (int x = 0; x < size.x; x++) sum += texelFetch(src, ivec2(x, y), 0).r;
+    for (int x = 0; x < size.x; x++) sum += texelFetch(src, origin + ivec2(x, y), 0).r;
     imageStore(dst, ivec2(0, y), vec4(sum));
 }
 """
@@ -1626,6 +1627,378 @@ void main() {
         }
         imageStore(dst, ivec2(t.x, t.y + outRow), vec4(shift, best, 0.0));
     }
+}
+"""
+
+    private const val FLOW_REFINE_START = """
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(binding = 0) uniform sampler2D reference;
+layout(binding = 1) uniform sampler2D alternate;
+layout(binding = 2) uniform sampler2D shifts;
+layout(rgba32f, binding = 0) writeonly uniform highp image2D dst;
+uniform ivec2 tiles;
+uniform int stride;
+uniform int pad;
+uniform ivec2 planeSize;
+uniform int row;
+uniform float noiseS;
+uniform float noiseO;
+uniform float damping;
+shared vec4 sSums[16][16];
+shared vec4 sRows[16];
+shared vec2 sFlow;
+shared vec4 sSystem;
+float referenceAt(ivec2 q) { return texelFetch(reference, q + ivec2(pad), 0).r; }
+float alternateAt(ivec2 q) { return texelFetch(alternate, clamp(q, ivec2(0), planeSize - 1) + ivec2(pad), 0).r; }
+float sampleAlternate(vec2 at) {
+    vec2 corner = floor(at);
+    vec2 f = at - corner;
+    ivec2 c = ivec2(corner);
+    float top = mix(alternateAt(c), alternateAt(c + ivec2(1, 0)), f.x);
+    float bottom = mix(alternateAt(c + ivec2(0, 1)), alternateAt(c + ivec2(1, 1)), f.x);
+    return mix(top, bottom, f.y);
+}
+float gradientAt(ivec2 q, ivec2 axis, int n) {
+    int k = axis.x != 0 ? q.x : q.y;
+    if (k == 0) return referenceAt(q + axis) - referenceAt(q);
+    if (k == n - 1) return referenceAt(q) - referenceAt(q - axis);
+    return 0.5 * (referenceAt(q + axis) - referenceAt(q - axis));
+}
+void main() {
+    ivec2 t = ivec2(gl_WorkGroupID.xy);
+    bool inside = t.x < tiles.x && t.y < tiles.y;
+    t = min(t, tiles - 1);
+    int i = int(gl_LocalInvocationID.x);
+    int j = int(gl_LocalInvocationID.y);
+    int index = j * 16 + i;
+    ivec2 at = t * stride + ivec2(i, j) - ivec2(pad);
+    ivec2 q = clamp(at, ivec2(0), planeSize - 1);
+    float value = referenceAt(q);
+    float gx = gradientAt(q, ivec2(1, 0), planeSize.x);
+    float gy = gradientAt(q, ivec2(0, 1), planeSize.y);
+    sSums[j][i] = vec4(gx * gx, gy * gy, gx * gy, value);
+    barrier();
+    if (i == 0) {
+        vec4 s = vec4(0.0);
+        for (int x = 0; x < 16; x++) s += sSums[j][x];
+        sRows[j] = s;
+    }
+    barrier();
+    if (index == 0) {
+        vec4 h = vec4(0.0);
+        for (int y = 0; y < 16; y++) h += sRows[y];
+        // What the sensor's noise alone adds to each diagonal at the tile's level (Levenberg's damping)
+        float lambda = damping * (noiseS * max(h.w / 256.0, 0.0) + noiseO);
+        h.xy += lambda;
+        sSystem = vec4(h.xyz, h.x * h.y - h.z * h.z);
+        sFlow = texelFetch(shifts, ivec2(t.x, t.y + row), 0).xy;
+    }
+    barrier();
+    vec4 system = sSystem;
+    vec2 flow = sFlow;
+"""
+
+    /** One step of [FLOW_REFINE]: the error's sums against the gradients, the solved step, the flow moved by it. */
+    private const val FLOW_STEP = """
+    {
+        float e = sampleAlternate(vec2(at) + flow.yx) - value;
+        sSums[j][i] = vec4(gx * e, gy * e, 0.0, 0.0);
+    }
+    barrier();
+    if (i == 0) {
+        vec4 s = vec4(0.0);
+        for (int x = 0; x < 16; x++) s += sSums[j][x];
+        sRows[j] = s;
+    }
+    barrier();
+    if (index == 0) {
+        vec2 b = vec2(0.0);
+        for (int y = 0; y < 16; y++) b += sRows[y].xy;
+        if (system.w > 0.0) {
+            float dx = (system.y * b.x - system.z * b.y) / system.w;
+            float dy = (system.x * b.y - system.z * b.x) / system.w;
+            sFlow = flow - vec2(clamp(dy, -1.0, 1.0), clamp(dx, -1.0, 1.0));
+        }
+    }
+    barrier();
+    flow = sFlow;
+"""
+
+    /**
+     * The sub-pixel part of each alternate's flow (the Wronski merge's alignment; Wronski et al. 2019, "Handheld Multi-Frame Super-Resolution", as
+     * Jamy Lafenetre's implementation (MIT) does it): three Lucas–Kanade steps in the inverse compositional form (Baker and Matthews 2004) per finest
+     * tile, starting from [ALIGN]'s whole-pixel shift. One 16 × 16 work group per tile, one invocation per tile pixel; [reference] and [alternate] are
+     * the frames' padded grays blurred with σ = 1. The reference's gradients (central differences, one-sided at the plane's edges – NumPy's
+     * `gradient`) and its Hessian are taken once at the tile's pixels clamped into the unpadded plane, each diagonal damped by what the sensor's noise
+     * alone adds to it at the tile's mean level ([damping] × (S·level + O), Levenberg's damping: a step in proportion to the real structure whatever the
+     * exposure – a fixed threshold on the determinant left most tiles of our under-exposed series whole-pixel – and none along a straight edge); each
+     * step samples the alternate where the flow moves those pixels (bilinear, the edge repeated), sums the error against the gradients and moves the
+     * flow by the solved step (at most a pixel per axis). Writes (flow y, flow x, 0, 0) at the tile, [row] rows down, like [ALIGN].
+     *
+     * GLSL ES 3.10 allows `barrier()` only outside any control flow in `main`, so each step is written out ([FLOW_STEP]) and the sums over the group
+     * are taken by rows, then by one invocation.
+     */
+    const val FLOW_REFINE = HEAD + FLOW_REFINE_START + FLOW_STEP + FLOW_STEP + FLOW_STEP + """
+    if (index == 0 && inside) imageStore(dst, ivec2(t.x, t.y + row), vec4(flow, 0.0, 0.0));
+}
+"""
+
+    /**
+     * Each alternate's flow with how much it varies around the tile (the Wronski merge's motion hint for the robustness): the largest difference of
+     * either axis across the 3 × 3 neighbouring tiles of the same frame (fewer at the grid's edges). [flows] holds the frames one under another,
+     * [tiles] rows each. Writes (flow y, flow x, variation, 0).
+     */
+    const val FLOW_SPAN = HEAD + GRID + """
+layout(binding = 0) uniform sampler2D flows;
+layout(rgba32f, binding = 0) writeonly uniform highp image2D dst;
+uniform ivec2 tiles;
+uniform int frames;
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= tiles.x || p.y >= tiles.y * frames) return;
+    int top = p.y / tiles.y * tiles.y;
+    vec2 high = vec2(-1e30);
+    vec2 low = vec2(1e30);
+    for (int dy = -1; dy <= 1; dy++) {
+        for (int dx = -1; dx <= 1; dx++) {
+            ivec2 n = p + ivec2(dx, dy);
+            if (n.x < 0 || n.x >= tiles.x || n.y < top || n.y >= top + tiles.y) continue;
+            vec2 f = texelFetch(flows, n, 0).xy;
+            high = max(high, f);
+            low = min(low, f);
+        }
+    }
+    vec2 span = high - low;
+    imageStore(dst, p, vec4(texelFetch(flows, p, 0).xy, max(span.x, span.y), 0.0));
+}
+"""
+
+    /**
+     * The Bayer quad's four samples as the Wronski merge's guides take them: (red, first green, second green, blue) of quad [q] (clamped into the
+     * plane – OpenCV's BORDER_REPLICATE) of frame [layer], black taken off and 0..1 by the range as [GRAY_PAD] does. [order] holds each color's 2 × 2
+     * position (row by row) – red, the two greens in position order, blue.
+     */
+    private const val QUAD_SAMPLES = """
+layout(binding = 0) uniform usampler2DArray raws;
+uniform int layer;
+uniform vec4 black;
+uniform float range;
+uniform ivec4 order;
+uniform ivec2 quadSize;
+vec4 quadAt(ivec2 q) {
+    ivec2 base = clamp(q, ivec2(0), quadSize - 1) * 2;
+    vec4 v;
+    for (int k = 0; k < 4; k++) {
+        int position = order[k];
+        v[k] = (float(texelFetch(raws, ivec3(base + ivec2(position & 1, position >> 1), layer), 0).r) - black[position]) / range;
+    }
+    return v;
+}
+"""
+
+    /**
+     * A frame's guide for the Wronski merge's robustness (Lafenetre's implementation, MIT): per Bayer quad, the square roots' (variance-stabilized)
+     * 3 × 3 mean weighted (1 2 1)² / 16 as YCoCg – green the two greens' sum – blended toward (½ Cg, 0, 0) where the two greens disagree
+     * ([greenDiff] × their weighted difference, at most 1); and the local deviation (the 3 × 3 box's standard deviation summed over the colors, a
+     * third of it), at least the greens' disagreement. Writes (Y, Cg, Co, deviation) in full floats: half floats moved the robustness by up to 0.035
+     * on 1 % of the quads (the weight is steep in the distance).
+     */
+    const val WRONSKI_GUIDE = HEAD + GRID + QUAD_SAMPLES + """
+layout(rgba32f, binding = 0) writeonly uniform highp image2D dst;
+uniform float greenDiff;
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= quadSize.x || p.y >= quadSize.y) return;
+    float taps[3] = float[3](0.25, 0.5, 0.25);
+    vec3 mean = vec3(0.0);
+    vec3 m0 = vec3(0.0);
+    vec3 m1 = vec3(0.0);
+    float greens = 0.0;
+    for (int dy = -1; dy <= 1; dy++) {
+        for (int dx = -1; dx <= 1; dx++) {
+            vec4 s = sqrt(max(quadAt(p + ivec2(dx, dy)), 0.0));
+            vec3 rgb = vec3(s.x, s.y + s.z, s.w);
+            float w = taps[dy + 1] * taps[dx + 1];
+            mean += w * rgb;
+            m0 += rgb;
+            m1 += rgb * rgb;
+            greens += w * abs(s.y - s.z);
+        }
+    }
+    m0 /= 9.0;
+    m1 /= 9.0;
+    vec3 spread = m1 - m0 * m0;
+    float deviation = max(sqrt(max(spread.r + spread.g + spread.b, 0.0)) / 3.0, greens);
+    float y = 0.25 * (mean.r + mean.g + mean.b);
+    float cg = 0.25 * (mean.g - mean.r - mean.b);
+    float co = 0.5 * (mean.r - mean.b);
+    float impact = min(1.0, greenDiff * greens);
+    imageStore(dst, p, vec4(y * (1.0 - impact) + 0.5 * cg * impact, cg * (1.0 - impact), co * (1.0 - impact), deviation));
+}
+"""
+
+    /**
+     * An alternate's robustness for the Wronski merge (Lafenetre's implementation): per Bayer quad, the frame's flow and its variation (bilinear
+     * between the tiles' centers – every [stride] quads –, held beyond), the alternate's guide where the flow moves the quad (bilinear, the edge
+     * repeated) against the reference's: the color distance, each channel shrunk by its noise (Wiener: d² · d² / (d² + 2σ²)), over the lesser
+     * deviation (at least the noise's); boosted [boost] times where the flow varies (≥ [minVariation]) and the picture has structure (deviation ≥
+     * [structure] × the noise's); the weight 2^min(−distance · [rejectScale] + [rejectOffset], 0). The noise from the sensor's model at the
+     * reference guide's (smoothed) level, as the square roots and the guide's mean carry it (Lafenetre reads his noise table by the guide's Y; a
+     * single quad's samples gave dark quads their own noise as the level). Writes the weight before [WRONSKI_ERODE].
+     */
+    const val WRONSKI_ROBUSTNESS = HEAD + GRID + """
+layout(binding = 0) uniform sampler2D referenceGuide;
+layout(binding = 1) uniform sampler2D alternateGuide;
+layout(binding = 2) uniform sampler2D flows;
+layout(r32f, binding = 0) writeonly uniform highp image2D dst;
+uniform ivec2 quadSize;
+uniform ivec2 tiles;
+uniform int row;
+uniform int stride;
+uniform float noiseS;
+uniform float noiseO;
+uniform float rejectScale;
+uniform float rejectOffset;
+uniform float boost;
+uniform float structure;
+uniform float minVariation;
+vec4 guideAt(vec2 at) {
+    vec2 corner = floor(at);
+    vec2 f = at - corner;
+    ivec2 c = ivec2(corner);
+    ivec2 hi = quadSize - 1;
+    vec4 top = mix(texelFetch(alternateGuide, clamp(c, ivec2(0), hi), 0), texelFetch(alternateGuide, clamp(c + ivec2(1, 0), ivec2(0), hi), 0), f.x);
+    vec4 bottom = mix(texelFetch(alternateGuide, clamp(c + ivec2(0, 1), ivec2(0), hi), 0), texelFetch(alternateGuide, clamp(c + ivec2(1, 1), ivec2(0), hi), 0), f.x);
+    return mix(top, bottom, f.y);
+}
+// The tiles' centers lie every stride quads from quad 0 ([Merge]'s TILE / 2 equals its PAD)
+vec3 flowAt(ivec2 q) {
+    vec2 t = clamp(vec2(q) / float(stride), vec2(0.0), vec2(tiles - 1));
+    ivec2 c = ivec2(floor(t));
+    ivec2 n = min(c + 1, tiles - 1);
+    vec2 f = t - vec2(c);
+    vec3 top = mix(texelFetch(flows, ivec2(c.x, c.y + row), 0).xyz, texelFetch(flows, ivec2(n.x, c.y + row), 0).xyz, f.x);
+    vec3 bottom = mix(texelFetch(flows, ivec2(c.x, n.y + row), 0).xyz, texelFetch(flows, ivec2(n.x, n.y + row), 0).xyz, f.x);
+    return mix(top, bottom, f.y);
+}
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= quadSize.x || p.y >= quadSize.y) return;
+    vec3 flow = flowAt(p);
+    vec4 moved = guideAt(vec2(p) + flow.yx);
+    vec4 own = texelFetch(referenceGuide, p, 0);
+    float level = max(own.x, 0.0) * max(own.x, 0.0);
+    float v = max(noiseS * level + noiseO, 0.0) / (4.0 * max(level, 1e-4));
+    // The guide's mean weights' squared sum (0.140625) through Y, Cg (a sixteenth of 4v each) and Co (a quarter of 2v)
+    vec3 noise = 0.140625 * vec3(0.25 * v, 0.25 * v, 0.5 * v);
+    float noiseDeviation = sqrt(4.0 * v) / 3.0 * sqrt(8.0 / 9.0);
+    float deviation = max(min(own.w, moved.w), noiseDeviation);
+    vec3 d2 = (own.rgb - moved.rgb) * (own.rgb - moved.rgb);
+    d2 = d2 * d2 / max(d2 + 2.0 * noise, vec3(1e-30));
+    float boosted = flow.z >= minVariation && deviation >= structure * noiseDeviation ? boost : 1.0;
+    float apart = (d2.x + d2.y + d2.z) / max(deviation * deviation, 1e-30);
+    imageStore(dst, p, vec4(exp2(min(-apart * rejectScale * boosted + rejectOffset, 0.0))));
+}
+"""
+
+    /** The robustness' 5 × 5 minimum (the paper's erosion: a rejected place spreads), the edge repeated, into the frames' stack [row] rows down. */
+    const val WRONSKI_ERODE = HEAD + GRID + """
+layout(binding = 0) uniform sampler2D weights;
+layout(r32f, binding = 0) writeonly uniform highp image2D dst;
+uniform ivec2 size;
+uniform int row;
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= size.x || p.y >= size.y) return;
+    float least = 1e30;
+    for (int dy = -2; dy <= 2; dy++) {
+        for (int dx = -2; dx <= 2; dx++) least = min(least, texelFetch(weights, clamp(p + ivec2(dx, dy), ivec2(0), size - 1), 0).r);
+    }
+    imageStore(dst, ivec2(p.x, p.y + row), vec4(least));
+}
+"""
+
+    /**
+     * The Wronski merge's kernel per Bayer quad of the reference (Lafenetre's implementation, steerable kernels): the structure tensor of the square
+     * roots' luma from its diagonal differences over the quad's 2 × 2 neighbourhoods, its dominant direction and coherence; the strength (the first
+     * eigenvalue's root, noise-shrunk by the luma's variance; at least the greens' noise-shrunk disagreement) chooses between the detail kernel
+     * ([sigma] wide, shrunk [shrink] times across a coherent edge, stretched [stretch] times along it) and the wide one of flat places ([denoise] ×
+     * [sigma]) between [flatBelow] and [flatBelow] + [flatSpan]. Writes the precision matrix (xx, yy, xy, 0) in full-size pixels.
+     */
+    const val WRONSKI_PRECISION = HEAD + GRID + QUAD_SAMPLES + """
+layout(rgba16f, binding = 0) writeonly uniform highp image2D dst;
+uniform float noiseS;
+uniform float noiseO;
+uniform float sigma;
+uniform float denoise;
+uniform float flatBelow;
+uniform float flatSpan;
+uniform float stretch;
+uniform float shrink;
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= quadSize.x || p.y >= quadSize.y) return;
+    float luma[9];
+    float taps[3] = float[3](0.25, 0.5, 0.25);
+    float meanLuma = 0.0;
+    float greens = 0.0;
+    for (int dy = -1; dy <= 1; dy++) {
+        for (int dx = -1; dx <= 1; dx++) {
+            vec4 s = sqrt(max(quadAt(p + ivec2(dx, dy)), 0.0));
+            float l = 0.25 * (s.x + s.y + s.z + s.w);
+            luma[(dy + 1) * 3 + dx + 1] = l;
+            float w = taps[dy + 1] * taps[dx + 1];
+            meanLuma += w * l;
+            greens += w * abs(s.y - s.z);
+        }
+    }
+    float nene = 0.0;
+    float sese = 0.0;
+    float nese = 0.0;
+    for (int y = 0; y <= 1; y++) {
+        for (int x = 0; x <= 1; x++) {
+            // luma[(dy + 1) * 3 + dx + 1] is the luma dy rows and dx columns away
+            float ne = luma[y * 3 + x + 1] - luma[(y + 1) * 3 + x];
+            float se = luma[(y + 1) * 3 + x + 1] - luma[y * 3 + x];
+            nene += ne * ne;
+            sese += se * se;
+            nese += se * ne;
+        }
+    }
+    nene /= 8.0;
+    sese /= 8.0;
+    nese /= 8.0;
+    float trace = nene + sese;
+    float txx = 0.5 * trace + nese;
+    float tyy = 0.5 * trace - nese;
+    float txy = 0.5 * (sese - nene);
+    float level = meanLuma * meanLuma;
+    float v = max(noiseS * level + noiseO, 0.0) / (4.0 * max(level, 1e-4));
+    float lumaNoise = v / 4.0;
+    greens = greens > 0.0 ? greens * greens / (greens + 2.0 * v) : 0.0;
+    float delta = txx - tyy;
+    float gap = length(vec2(delta, 2.0 * txy));
+    float l1 = max(0.0, 0.5 * (txx + tyy + gap));
+    float l2 = max(0.0, 0.5 * (txx + tyy - gap));
+    vec2 e = delta >= 0.0 ? vec2(gap + delta, 2.0 * txy) : vec2(2.0 * txy, gap - delta);
+    float norm = length(e);
+    e = norm > 0.0 ? e / max(norm, 1e-30) : vec2(1.0, 0.0);
+    float s1 = sqrt(l1);
+    float s2 = sqrt(l2);
+    float coherence = (s1 - s2) / (s1 + s2 + 1e-6);
+    l1 = l1 > 0.0 ? l1 * l1 / (l1 + lumaNoise) : 0.0;
+    float strength = max(sqrt(l1), greens);
+    float base = 1.0 / sigma;
+    float flatK = 1.0 / (sigma * denoise);
+    float blur = clamp(1.0 - (strength - flatBelow) / flatSpan, 0.0, 1.0);
+    float k1 = base + (shrink / sigma - base) * min(coherence, 5.0 * strength);
+    k1 = k1 + (flatK - k1) * blur;
+    float k2 = base + (1.0 / (stretch * sigma) - base) * coherence;
+    k2 = k2 + (flatK - k2) * coherence;
+    vec2 e2 = vec2(-e.y, e.x);
+    float a = k1 * k1;
+    float b = k2 * k2;
+    imageStore(dst, p, vec4(a * e.x * e.x + b * e2.x * e2.x, a * e.y * e.y + b * e2.y * e2.y, a * e.x * e.y + b * e2.x * e2.y, 0.0));
 }
 """
 

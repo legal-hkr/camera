@@ -10,6 +10,7 @@
     <string name="label_licenses">Licencje open source</string>
     <string name="desc_licenses">Składniki open source użyte w aplikacji</string>
     <string name="label_apache_license">Apache License 2.0</string>
+    <string name="label_mit_license">MIT License</string>
     <string name="button_close">Zamknij</string>
     <string name="title_settings_group_app">Aplikacja</string>
     <string name="title_settings_group_data">Dane</string>

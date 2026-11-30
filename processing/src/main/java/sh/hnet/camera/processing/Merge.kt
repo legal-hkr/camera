@@ -71,10 +71,27 @@ internal class Merge(private val gpu: Gpu, private val frames: List<FrameMeta>, 
                 int("pad", PAD)
                 ints("size", planeWidth, planeHeight)
             }
-            gpu.runLines(Shaders.ROW_SUM, planeHeight, samplers = listOf(energy), images = listOf(rows)) { ints("size", planeWidth, planeHeight) }
+            gpu.runLines(Shaders.ROW_SUM, planeHeight, samplers = listOf(energy), images = listOf(rows)) {
+                ints("size", planeWidth, planeHeight)
+                ints("origin", 0, 0)
+            }
             return gpu.read(rows, 1).sumOf { it.toDouble() } / (planeWidth.toDouble() * planeHeight)
         } finally {
             energy.close()
+            rows.close()
+        }
+    }
+
+    /** The mean of a frame's (unpadded) gray read inside its padded one: the Wronski merge's parameters follow the reference's SNR. */
+    fun meanLevel(gray: Texture): Double {
+        val rows = gpu.texture(1, planeHeight, GLES30.GL_R32F)
+        try {
+            gpu.runLines(Shaders.ROW_SUM, planeHeight, samplers = listOf(gray), images = listOf(rows)) {
+                ints("size", planeWidth, planeHeight)
+                ints("origin", PAD, PAD)
+            }
+            return gpu.read(rows, 1).sumOf { it.toDouble() } / (planeWidth.toDouble() * planeHeight)
+        } finally {
             rows.close()
         }
     }
@@ -112,6 +129,47 @@ internal class Merge(private val gpu: Gpu, private val frames: List<FrameMeta>, 
             }
             coarse = out.takeIf { index > 0 }
             coarseGrid = tilesX to tilesY
+        }
+    }
+
+    /**
+     * Every alternate's flow at sub-pixel precision for the Wronski merge ([Shaders.FLOW_REFINE] from [shifts], [ALIGN]'s whole-pixel ones) and how much
+     * it varies around each tile ([Shaders.FLOW_SPAN]): [grays] are the frames' padded grays (their pyramids' finest levels). The result holds
+     * [others]' tiles one frame under another, as [shifts] does: (flow y, flow x, variation, 0) in half-size pixels.
+     */
+    fun refine(grays: List<Texture>, shifts: Texture, reference: Int, others: List<Int>, tilesX: Int, tilesY: Int): Texture {
+        mark("merge: flow refinement")
+        val refined = gpu.texture(tilesX, maxOf(tilesY * others.size, 1), GLES30.GL_RGBA32F)
+        try {
+            blur(gpu, grays[reference], FLOW_BLUR).use { blurredReference ->
+                others.forEachIndexed { a, other ->
+                    blur(gpu, grays[other], FLOW_BLUR).use { blurred ->
+                        gpu.runGroups(Shaders.FLOW_REFINE, tilesX, tilesY, samplers = listOf(blurredReference, blurred, shifts), images = listOf(refined)) {
+                            ints("tiles", tilesX, tilesY)
+                            int("stride", STRIDE)
+                            int("pad", PAD)
+                            ints("planeSize", planeWidth, planeHeight)
+                            int("row", a * tilesY)
+                            float("noiseS", frames[reference].noiseS.toFloat())
+                            float("noiseO", frames[reference].noiseO.toFloat())
+                            float("damping", FLOW_DAMPING)
+                        }
+                    }
+                }
+            }
+            val flows = gpu.texture(tilesX, refined.height, GLES30.GL_RGBA32F)
+            try {
+                gpu.run(Shaders.FLOW_SPAN, tilesX, refined.height, samplers = listOf(refined), images = listOf(flows)) {
+                    ints("tiles", tilesX, tilesY)
+                    int("frames", others.size)
+                }
+            } catch (e: Throwable) {
+                flows.close()
+                throw e
+            }
+            return flows
+        } finally {
+            refined.close()
         }
     }
 
@@ -222,6 +280,19 @@ internal class Merge(private val gpu: Gpu, private val frames: List<FrameMeta>, 
         /** HDR+'s c: how much difference counts as motion; and the spatial denoising after the merge (the prototype's defaults). */
         const val TEMPORAL = 8f
         const val SPATIAL = 1f
+
+        /** The grays' blur before the flow's sub-pixel steps (Lafenetre's implementation). */
+        private const val FLOW_BLUR = 1.0
+
+        /**
+         * What the sensor's noise adds to each diagonal of a tile's Hessian in [Shaders.FLOW_REFINE] per unit of a sample's variance: the tile's
+         * pixels times the blurred central difference's gain on white noise (its kernel's squared sum, the blur's row times the derivative's), a
+         * quarter for the gray (the mean of four samples).
+         */
+        private val FLOW_DAMPING: Float = Stats.gaussianKernel(FLOW_BLUR).let { k ->
+            val derivative = DoubleArray(k.size + 2) { 0.5 * k.getOrElse(it) { 0f } - 0.5 * k.getOrElse(it - 2) { 0f } }
+            (TILE * TILE * derivative.sumOf { it * it } * k.sumOf { it.toDouble() * it } / 4).toFloat()
+        }
 
         /** Coarse to fine as the prototype: (factor from the level below, tile, stride, search radius, distance); level 0 is the merge's grid. */
         private val LEVELS = listOf(Level(1, TILE, STRIDE, 1, false), Level(2, 16, 16, 4, true), Level(4, 16, 16, 4, true), Level(4, 8, 8, 4, true))

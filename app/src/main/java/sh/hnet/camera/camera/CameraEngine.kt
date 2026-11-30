@@ -265,8 +265,8 @@ class SeriesTaken(
     val focalLength: Float?,
     val focalLength35: Int?,
     /**
-     * The camera's own photo of the moment (its JPEG, lying as the sensor does: no turn asked), whose tones and colors the development takes (D39, D45); null
-     * when it wasn't asked for, completed with null when it didn't come.
+     * The camera's own photo of the moment (its JPEG, lying as the sensor does: no turn asked), whose tones and colors the development takes (D39, D45) and
+     * which is saved as the photo until the development replaces it (D50); null when it wasn't asked for, completed with null when it didn't come.
      */
     val guide: Deferred<ByteArray?>? = null,
 )
@@ -1406,7 +1406,8 @@ class CameraEngine(context: Context) {
         if (request.camera.flash) builder.set(CaptureRequest.FLASH_MODE, CameraMetadata.FLASH_MODE_OFF)
         if (request.camera.zsl) builder.set(CaptureRequest.CONTROL_ENABLE_ZSL, true)
         builder.set(CaptureRequest.JPEG_ORIENTATION, 0)
-        builder.set(CaptureRequest.JPEG_QUALITY, GUIDE_JPEG_QUALITY)
+        // D50: saved as the photo until ours replaces it, so at the photos' own quality (was 90 while it only guided the development)
+        builder.set(CaptureRequest.JPEG_QUALITY, JPEG_QUALITY)
         builder.setTag(GUIDE_TAG)
         output.drain()
         val bytes = CompletableDeferred<ByteArray?>()
@@ -2657,7 +2658,6 @@ class CameraEngine(context: Context) {
 
         /** How long the camera's own photo for a series' colors may take (its processing runs while the series is taken and uploaded). */
         const val GUIDE_WAIT_MS = 3_000L
-        const val GUIDE_JPEG_QUALITY: Byte = 90
         /** The diagonal of a 35 mm frame, for the EXIF's equivalent focal length. */
         const val FULL_FRAME_DIAGONAL_MM = 43.267
         /** How long after its photo a raw image and the result may still come. */

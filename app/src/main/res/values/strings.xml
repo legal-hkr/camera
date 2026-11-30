@@ -10,6 +10,7 @@
     <string name="label_licenses">Open-source licenses</string>
     <string name="desc_licenses">Open-source components used by Camera</string>
     <string name="label_apache_license">Apache License 2.0</string>
+    <string name="label_mit_license">MIT License</string>
     <string name="button_close">Close</string>
     <string name="title_settings_group_app">App</string>
     <string name="title_settings_group_data">Data</string>

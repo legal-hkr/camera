@@ -64,6 +64,9 @@ internal class Gpu(share: Gpu? = null, private val cache: File? = null) : AutoCl
 
     val renderer: String get() = GLES20.glGetString(GLES20.GL_RENDERER).orEmpty()
 
+    /** The largest texture side this context takes (asked once, on the thread that holds the context). */
+    val maxTextureSize: Int by lazy { IntArray(1).also { GLES20.glGetIntegerv(GLES20.GL_MAX_TEXTURE_SIZE, it, 0) }[0] }
+
     /** A texture of [format] (sized internal format); single-level, nearest sampling. */
     fun texture(width: Int, height: Int, format: Int): Texture {
         val id = IntArray(1)

@@ -255,8 +255,8 @@ class QualityTests(context: Context, private val preview: PreviewHost) {
 
     // The camera's own photo (Ultra HDR where offered) at a zoom ratio, with the lens it chose
     /**
-     * The camera's own photo at [zoom], saved as [name]. [zsl]: taken as the app takes its development's reference – from the camera's buffer of frames,
-     * JPEG quality 90 – not as a fresh still at 95.
+     * The camera's own photo at [zoom], saved as [name]. [zsl]: taken as the app takes its development's reference – from the camera's buffer of frames –
+     * not as a fresh still (both at JPEG quality 95, as the app's since it saves that reference as the photo until its own replaces it).
      */
     private suspend fun photo(
         device: CameraDevice, thread: CameraThread, surface: Surface, chars: CameraCharacteristics, zoom: Float, folder: String, name: String, zsl: Boolean = false,
@@ -275,7 +275,7 @@ class QualityTests(context: Context, private val preview: PreviewHost) {
                     addTarget(queue.reader.surface)
                     set(CaptureRequest.CONTROL_ZOOM_RATIO, zoom)
                     set(CaptureRequest.JPEG_ORIENTATION, chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0)
-                    set(CaptureRequest.JPEG_QUALITY, (if (zsl) 90 else 95).toByte())
+                    set(CaptureRequest.JPEG_QUALITY, 95.toByte())
                     if (zsl) set(CaptureRequest.CONTROL_ENABLE_ZSL, true)
                 }
                 val result = session.captureOnce(request.build(), thread)

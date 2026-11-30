@@ -28,18 +28,20 @@ import sh.hnet.camera.ui.components.SettingsPage
 import sh.hnet.camera.ui.components.settingsRowColors
 
 /** A license a shipped component comes under. */
-private enum class License { APACHE, GPL }
+private enum class License { APACHE, MIT, GPL }
 
 /**
  * What ships in the app and under which license (checked against the release runtime classpath;
  * update when a dependency is added), and the authors whose work the app's own code is ported from:
  * all Apache 2.0 but RCD, the photo processing's demosaicing, ported from RawTherapee's
- * `rtengine/rcd_demosaic.cc` (GPL-3.0, as the app).
+ * `rtengine/rcd_demosaic.cc` (GPL-3.0, as the app), and Jamy Lafenetre's implementation of the
+ * handheld multi-frame merge, whose parameters and details the photo processing follows (MIT).
  */
 private val COMPONENTS = listOf(
     "AndroidX (Jetpack Compose, Material 3, Navigation 3, DataStore, Lifecycle, Activity, Core, ExifInterface)" to License.APACHE,
     "zxing-cpp" to License.APACHE,
     "Ratio Corrected Demosaicing (Luis Sanz Rodríguez, Ingo Weyrich; RawTherapee)" to License.GPL,
+    "Handheld Multi-Frame Super-Resolution (Jamy Lafenetre)" to License.MIT,
     "Kotlin" to License.APACHE,
     "kotlinx.coroutines" to License.APACHE,
     "kotlinx.serialization" to License.APACHE,
@@ -57,19 +59,24 @@ private val COMPONENTS = listOf(
 @Composable
 fun LicensesScreen(onBack: () -> Unit, onOpenGpl: () -> Unit) {
     val resources = LocalResources.current
-    val licenseText = remember(resources) { resources.openRawResource(R.raw.apache_license_2_0).bufferedReader().use { it.readText() } }
-    var showing by rememberSaveable { mutableStateOf(false) }
-    val license = stringResource(R.string.label_apache_license)
+    var showing by rememberSaveable { mutableStateOf<License?>(null) }
+    val apache = stringResource(R.string.label_apache_license)
+    val mit = stringResource(R.string.label_mit_license)
     val gpl = stringResource(R.string.label_about_license_name)
+    fun nameOf(kind: License) = when (kind) {
+        License.APACHE -> apache
+        License.MIT -> mit
+        License.GPL -> gpl
+    }
     SettingsPage(title = stringResource(R.string.label_licenses), onBack = onBack) {
         SettingsGroup {
             COMPONENTS.forEach { (name, kind) ->
                 row { shapes ->
                     SegmentedListItem(
-                        onClick = { if (kind == License.GPL) onOpenGpl() else showing = true },
+                        onClick = { if (kind == License.GPL) onOpenGpl() else showing = kind },
                         shapes = shapes,
                         colors = settingsRowColors(),
-                        supportingContent = { Text(if (kind == License.GPL) gpl else license) },
+                        supportingContent = { Text(nameOf(kind)) },
                     ) {
                         Text(name)
                     }
@@ -77,16 +84,20 @@ fun LicensesScreen(onBack: () -> Unit, onOpenGpl: () -> Unit) {
             }
         }
     }
-    if (showing) {
+    showing?.let { kind ->
+        val licenseText = remember(resources, kind) {
+            val raw = if (kind == License.MIT) R.raw.mit_license_handheld_sr else R.raw.apache_license_2_0
+            resources.openRawResource(raw).bufferedReader().use { it.readText() }
+        }
         AlertDialog(
-            onDismissRequest = { showing = false },
-            title = { Text(license) },
+            onDismissRequest = { showing = null },
+            title = { Text(nameOf(kind)) },
             text = {
                 SelectionContainer(Modifier.heightIn(max = 480.dp).verticalScroll(rememberScrollState())) {
                     Text(licenseText, style = MaterialTheme.typography.bodySmall)
                 }
             },
-            confirmButton = { DialogConfirmButton(onClick = { showing = false }) { Text(stringResource(R.string.button_close)) } },
+            confirmButton = { DialogConfirmButton(onClick = { showing = null }) { Text(stringResource(R.string.button_close)) } },
         )
     }
 }

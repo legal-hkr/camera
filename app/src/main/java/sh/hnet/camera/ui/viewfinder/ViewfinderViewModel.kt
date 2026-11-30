@@ -13,6 +13,7 @@ import android.media.AudioManager
 import android.media.MediaActionSound
 import android.media.ToneGenerator
 import android.os.SystemClock
+import android.util.Log
 import android.view.KeyEvent
 import android.view.Surface
 import androidx.exifinterface.media.ExifInterface
@@ -27,6 +28,7 @@ import kotlin.math.ln
 import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -1806,15 +1808,43 @@ class ViewfinderViewModel(app: Application) : AndroidViewModel(app) {
                         val saved = if (series != null) {
                             val (taken, shot) = series
                             try {
+                                // D50: the camera's own photo of the moment in the gallery at once (the thumbnail shows it, the queue's ring goes on
+                                // around it), replaced in place by ours once developed – or kept when the development fails
+                                // (saved meanwhile: a cut to 1:1 or 16:9 encodes it again, which the development needn't wait for)
+                                // Best effort: whatever goes wrong with it (memory for the cut), the development goes on
+                                val saving = async {
+                                    try {
+                                        taken.guide?.let { pending -> withTimeoutOrNull(PROXY_WAIT_MS) { pending.await() } }?.let { bytes ->
+                                            media.saveProxy(bytes, photo.takenAt, photo.orientation, taken.aspect, mirror, note = "hal: until own", place)
+                                        }?.also { _ui.update { if (newestSeries == seriesId) it.copy(pendingThumbnail = null) else it } }
+                                    } catch (e: CancellationException) {
+                                        throw e
+                                    } catch (e: Throwable) {
+                                        Log.w(TAG, "Camera's photo not saved first: ${e.javaClass.simpleName}")
+                                        null
+                                    }
+                                }
                                 // Developed in the queue's turn, then saved with its EXIF (the place too, where it was known at the shot)
                                 val processed = shot.develop(taken, photo.orientation, photo.takenAt, mirror) { share ->
                                     if (newestSeries == seriesId) _ui.update { it.copy(processProgress = share) }
                                 }
-                                if (processed == null) {
-                                    _photoLost.tryEmit(Unit)
-                                    null
-                                } else {
-                                    media.saveProcessed(processed.bytes, photo.takenAt, processed.exif, place)
+                                val proxy = saving.await()
+                                when {
+                                    processed == null && proxy == null -> {
+                                        _photoLost.tryEmit(Unit)
+                                        null
+                                    }
+                                    processed == null -> proxy?.also { media.addTags(it, mapOf(ExifInterface.TAG_USER_COMMENT to "hal: own failed")) }
+                                    proxy == null -> media.saveProcessed(processed.bytes, photo.takenAt, processed.exif, place)
+                                    else -> when (media.replaceProcessed(proxy, processed.bytes, processed.exif, place)) {
+                                        MediaFiles.Replaced.REPLACED -> proxy
+                                        MediaFiles.Replaced.KEPT -> proxy.also { media.addTags(it, mapOf(ExifInterface.TAG_USER_COMMENT to "hal: own not written")) }
+                                        // Neither could be written back: ours as a photo of its own, else the shot is lost
+                                        MediaFiles.Replaced.BROKEN -> media.saveProcessed(processed.bytes, photo.takenAt, processed.exif, place) ?: run {
+                                            _photoLost.tryEmit(Unit)
+                                            null
+                                        }
+                                    }
                                 }
                             } finally {
                                 shot.close()
@@ -1971,6 +2001,10 @@ class ViewfinderViewModel(app: Application) : AndroidViewModel(app) {
         const val SCREEN_FLASH_WARM_MS = 300L
         const val SCREEN_FLASH_WAIT_MS = 1_000L
         const val LATE_PLACE_MS = 5_000L
+        const val TAG = "Viewfinder"
+
+        /** D50: how long a series' photo waits for the camera's own photo of the moment to show it first (the engine gives up on it after 3 s). */
+        const val PROXY_WAIT_MS = 4_000L
         const val KEY_ZOOM_STEP = 1.1
         const val REFRESH_SETTLE_MS = 300L
         const val MOTION_AROUND_NS = 1_500_000_000L

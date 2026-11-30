@@ -6,6 +6,8 @@ import android.content.ContentValues
 import android.content.Context
 import android.database.ContentObserver
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Matrix
 import android.location.Location
 import android.net.Uri
 import android.os.Bundle
@@ -16,10 +18,14 @@ import android.provider.MediaStore
 import android.system.Os
 import android.util.Log
 import android.util.Size
+import androidx.exifinterface.media.ExifInterface
 import java.io.EOFException
+import java.io.File
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
+import kotlin.math.abs
+import kotlin.math.roundToInt
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -80,6 +86,74 @@ class MediaFiles(private val context: Context) {
         writePhoto(bytes, takenAt, FileNames.photo(takenAt), crop = null, mirror = false, mark = null, tags = tags, location = location)?.also { show(it, "image/jpeg", takenAt = takenAt) }
 
     /**
+     * D50: the camera's own photo of a series' moment saved at once, to be seen and opened while the app develops its own, which then replaces it in place
+     * ([replaceProcessed]). Its pixels lie as the sensor's: turned by its EXIF ([orientation] degrees clockwise, as the JPEG's), cut to the shot's
+     * [aspect] (the long side over the short), mirrored where asked; [note] in its EXIF's user comment (the tests' D35).
+     */
+    suspend fun saveProxy(bytes: ByteArray, takenAt: Long, orientation: Int, aspect: Double, mirror: Boolean, note: String?, location: Location?): Uri? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }.also { BitmapFactory.decodeByteArray(bytes, 0, bytes.size, it) }
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+        val long = maxOf(bounds.outWidth, bounds.outHeight)
+        val short = minOf(bounds.outWidth, bounds.outHeight)
+        // The sensor's way round (StillCrop turns it for a camera that turned its pixels); none when the photo has the shot's shape already
+        val crop = when {
+            abs(long.toDouble() / short - aspect) < 0.01 -> null
+            aspect > long.toDouble() / short -> PixelSize(long, (long / aspect).roundToInt())
+            else -> PixelSize((short * aspect).roundToInt(), short)
+        }
+        val tags = buildMap {
+            val turn = when (orientation) {
+                90 -> ExifInterface.ORIENTATION_ROTATE_90
+                180 -> ExifInterface.ORIENTATION_ROTATE_180
+                270 -> ExifInterface.ORIENTATION_ROTATE_270
+                else -> ExifInterface.ORIENTATION_NORMAL
+            }
+            put(ExifInterface.TAG_ORIENTATION, turn.toString())
+            note?.let { put(ExifInterface.TAG_USER_COMMENT, it) }
+        }
+        return writePhoto(bytes, takenAt, FileNames.photo(takenAt), crop, mirror, mark = null, tags = tags, location = location, turn = orientation)
+            ?.also { show(it, "image/jpeg", takenAt = takenAt) }
+    }
+
+    /** What became of the camera's photo when the development came ([replaceProcessed]). */
+    enum class Replaced { REPLACED, KEPT, BROKEN }
+
+    /**
+     * D50: the camera's photo saved by [saveProxy] replaced by the app's own development, already framed and encoded – the same entry, name and address –
+     * with its EXIF [tags] (and the place, where known); the thumbnail follows. [Replaced.KEPT]: it couldn't be, the camera's photo stays as it was (or
+     * stays deleted, when it was deleted meanwhile); [Replaced.BROKEN]: neither could be written back (the entry is left empty or cut).
+     */
+    suspend fun replaceProcessed(proxy: Uri, bytes: ByteArray, tags: Map<String, String>, location: Location?): Replaced = withContext(Dispatchers.IO) {
+        // The new file made whole first (its EXIF written into a copy in the cache), then written over the photo, whose bytes are put back if that fails
+        var temp: File? = null
+        val whole = try {
+            temp = File.createTempFile("processed", ".jpg", context.cacheDir).also { it.writeBytes(bytes) }
+            runCatching { ParcelFileDescriptor.open(temp, ParcelFileDescriptor.MODE_READ_WRITE).use { StillCrop.setTags(it, tags, location) } }
+                .onFailure { Log.w(TAG, "EXIF not written: ${it.javaClass.simpleName}") }
+            temp.readBytes()
+        } catch (e: Exception) {
+            Log.w(TAG, "Photo not prepared: ${e.javaClass.simpleName}")
+            return@withContext Replaced.KEPT
+        } finally {
+            temp?.delete()
+        }
+        val before = runCatching { resolver.openInputStream(proxy)?.use { it.readBytes() } }.getOrNull() ?: return@withContext Replaced.KEPT
+        val written = runCatching { resolver.openOutputStream(proxy, "wt")!!.use { it.write(whole) } }
+        if (written.isFailure) {
+            Log.w(TAG, "Photo not replaced: ${written.exceptionOrNull()?.javaClass?.simpleName}")
+            val restored = runCatching { resolver.openOutputStream(proxy, "wt")!!.use { it.write(before) } }.isSuccess
+            return@withContext if (restored) Replaced.KEPT else Replaced.BROKEN
+        }
+        refreshThumbnail(proxy, whole)
+        Replaced.REPLACED
+    }
+
+    /** EXIF [tags] written into a saved photo (the tests' note when the development failed and the camera's photo stays). */
+    suspend fun addTags(uri: Uri, tags: Map<String, String>) = withContext(Dispatchers.IO) {
+        runCatching { resolver.openFileDescriptor(uri, "rw")?.use { StillCrop.setTags(it, tags, null) } }.onFailure { Log.w(TAG, "EXIF not written: ${it.javaClass.simpleName}") }
+    }
+
+    /**
      * A burst's frame [index] (0 the cover), written as it comes (LOGIKA §18): named and marked as Google's camera does (D12), cut and mirrored as a photo is.
      * The cover is shown in the thumbnail, the others only counted there.
      */
@@ -96,7 +170,7 @@ class MediaFiles(private val context: Context) {
     /** [exposureNs]: a time the camera's EXIF couldn't hold, written over its own. */
     private suspend fun writePhoto(
         bytes: ByteArray, takenAt: Long, name: String, crop: PixelSize?, mirror: Boolean, exposureNs: Long? = null, mark: ((ByteArray) -> ByteArray)?,
-        tags: Map<String, String>? = null, location: Location? = null,
+        tags: Map<String, String>? = null, location: Location? = null, turn: Int? = null,
     ): Uri? = withContext(Dispatchers.IO) {
         val values = ContentValues().apply {
             put(MediaStore.MediaColumns.DISPLAY_NAME, name)
@@ -108,7 +182,7 @@ class MediaFiles(private val context: Context) {
         val uri = runCatching { resolver.insert(MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY), values) }.getOrNull() ?: return@withContext null
         try {
             // Cut to its aspect and mirrored where asked, encoded again; else the camera's own file
-            val edited = if (crop != null || mirror) StillCrop.edit(bytes, crop, mirror) else null
+            val edited = if (crop != null || mirror) StillCrop.edit(bytes, crop, mirror, turn) else null
             val written = (edited?.bytes ?: bytes).let { mark?.invoke(it) ?: it }
             resolver.openOutputStream(uri)!!.use { it.write(written) }
             if (edited != null) {
@@ -123,7 +197,11 @@ class MediaFiles(private val context: Context) {
             }
             resolver.update(uri, ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }, null, null)
             uri
-        } catch (e: Exception) {
+        } catch (e: CancellationException) {
+            runCatching { resolver.delete(uri, null, null) }
+            throw e
+        } catch (e: Throwable) {
+            // An error too (memory for the cut's decoding): no pending entry left behind
             Log.w(TAG, "Photo not saved: ${e.javaClass.simpleName}")
             runCatching { resolver.delete(uri, null, null) }
             null
@@ -284,6 +362,26 @@ class MediaFiles(private val context: Context) {
             latest = uri to mime
             _last.value = LastShot(uri, mime, thumbnail, burst)
         }
+    }
+
+    /**
+     * The thumbnail made again when it shows [uri], from the [bytes] just written into it: the media storage's rescan comes later, and its thumbnail
+     * would still be the one before.
+     */
+    private suspend fun refreshThumbnail(uri: Uri, bytes: ByteArray) {
+        val thumbnail = runCatching { thumbnailOf(bytes) }.getOrNull() ?: return
+        showing.withLock { _last.update { if (it?.uri == uri) it.copy(thumbnail = thumbnail) else it } }
+    }
+
+    /** A JPEG's thumbnail about [THUMBNAIL_PX] (decoded at a power-of-two subsample), turned as its EXIF says. */
+    private fun thumbnailOf(bytes: ByteArray): Bitmap? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }.also { BitmapFactory.decodeByteArray(bytes, 0, bytes.size, it) }
+        var sample = 1
+        while (minOf(bounds.outWidth, bounds.outHeight) / (sample * 2) >= THUMBNAIL_PX) sample *= 2
+        val small = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, BitmapFactory.Options().apply { inSampleSize = sample }) ?: return null
+        val degrees = runCatching { ExifInterface(bytes.inputStream()).rotationDegrees }.getOrDefault(0)
+        if (degrees == 0) return small
+        return Bitmap.createBitmap(small, 0, 0, small.width, small.height, Matrix().apply { postRotate(degrees.toFloat()) }, true).also { if (it !== small) small.recycle() }
     }
 
     /**

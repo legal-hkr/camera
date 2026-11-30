@@ -26,9 +26,10 @@ object StillCrop {
 
     /**
      * The photo cut to [crop] (centered) and mirrored as the front camera's preview shows it ([mirror], Settings › Photos), the gain map with it. The mirror is
-     * left to right as the photo is seen: across the stored rows when the EXIF turns the picture a quarter. The camera's file unchanged when it can't be decoded.
+     * left to right as the photo is seen: across the stored rows when the EXIF turns the picture a quarter – or [turn] (degrees) when the turn is written
+     * only after (a photo taken unturned, D50). The camera's file unchanged when it can't be decoded.
      */
-    fun edit(bytes: ByteArray, crop: PixelSize?, mirror: Boolean): Edited? {
+    fun edit(bytes: ByteArray, crop: PixelSize?, mirror: Boolean, turn: Int? = null): Edited? {
         val source = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return null
         // The crop is the sensor's way round; a camera that turned the pixels itself (no EXIF turn) has them the other way
         val size = crop?.let { if ((source.width < source.height) != (it.width < it.height)) PixelSize(it.height, it.width) else it }
@@ -36,7 +37,7 @@ object StillCrop {
         val height = (size?.height ?: source.height).coerceAtMost(source.height)
         val x = (source.width - width) / 2
         val y = (source.height - height) / 2
-        val quarter = mirror && runCatching { ExifInterface(ByteArrayInputStream(bytes)).rotationDegrees % 180 != 0 }.getOrDefault(false)
+        val quarter = mirror && (turn?.let { it % 180 != 0 } ?: runCatching { ExifInterface(ByteArrayInputStream(bytes)).rotationDegrees % 180 != 0 }.getOrDefault(false))
         val flip = if (mirror) Matrix().apply { if (quarter) setScale(1f, -1f) else setScale(-1f, 1f) } else null
         val edited = Bitmap.createBitmap(source, x, y, width, height, flip, false)
         source.gainmap?.let { edited.gainmap = editGainmap(it, source, x, y, width, height, flip) }
