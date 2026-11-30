@@ -112,7 +112,11 @@ void main() {
 
     /**
      * The normalized mosaic to the white-balanced one: the lens shading gain of the sample's 2 × 2 position (bilinear on its grid, as the DNG
-     * GainMap), each color by its balance, clipped at 1 where the least sensitive channel saturates.
+     * GainMap), each color by its balance. Clipped to white only where the sensor saturates: near a saturated sample (the 3 × 3 neighborhood's
+     * largest raw level from `SAT_FROM` to `SAT_FULL`, smoothly) the ceiling goes from the sample's own saturation level (shading gain times its
+     * balance – no cut) to the level where the first channel saturates (shading gain times the smallest balance), so blown highlights stay white. A
+     * fixed 1 cut bright places away from the center (shading gains up to 4) and warm ones (balances up to 2.6) far below saturation into
+     * flat-topped patches: a lamp's reflection on a wall came out as a sharp oval.
      */
     const val PREPARE = HEAD + GRID + """
 layout(binding = 0) uniform sampler2D normalized;
@@ -122,6 +126,8 @@ uniform ivec4 cfa;
 uniform vec3 balance;
 uniform int hasShading;
 uniform ivec2 mapSize;
+const float SAT_FROM = 0.85;
+const float SAT_FULL = 0.98;
 uniform ivec2 size;
 float gainAt(int position, ivec2 p) {
     int dy = p.y & 1;
@@ -142,10 +148,17 @@ void main() {
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
     if (p.x >= size.x || p.y >= size.y) return;
     int position = (p.y & 1) * 2 + (p.x & 1);
-    float v = texelFetch(normalized, p, 0).r;
-    if (hasShading != 0) v *= gainAt(position, p);
-    v *= balance[cfa[position]];
-    imageStore(dst, p, vec4(min(v, 1.0)));
+    float gain = hasShading != 0 ? gainAt(position, p) : 1.0;
+    float own = balance[cfa[position]];
+    float v = texelFetch(normalized, p, 0).r * gain * own;
+    float near = 0.0;
+    for (int dy = -1; dy <= 1; dy++) {
+        for (int dx = -1; dx <= 1; dx++) {
+            near = max(near, texelFetch(normalized, clamp(p + ivec2(dx, dy), ivec2(0), size - 1), 0).r);
+        }
+    }
+    float white = smoothstep(SAT_FROM, SAT_FULL, near);
+    imageStore(dst, p, vec4(min(v, gain * mix(own, min(balance.r, min(balance.g, balance.b)), white))));
 }
 """
 
@@ -153,7 +166,8 @@ void main() {
      * RCD demosaicing (Ratio Corrected Demosaicing, Luis Sanz Rodríguez; RawTherapee's rtengine/rcd_demosaic.cc, GPL-3.0, by Luis Sanz Rodríguez and
      * Ingo Weyrich), in five passes over the balanced mosaic as the computer prototype's `rcd.py` (D40 A, 28 Nov 2026: Malvar's linear interpolation
      * left zigzags on window frames and colored dots at bright lights). This one: each pixel's vertical, horizontal and two diagonal high-pass energies
-     * (squared) and the low-pass filter. Mirrored borders.
+     * (squared) and the low-pass filter. Mirrored borders. Not clipped at 1 as in RawTherapee, whose data is normalized to the white level: the
+     * balanced mosaic goes up to its own clipping level (above), and the steps are ratios and differences, the same at any scale.
      */
     const val RCD_STATS = HEAD + GRID + """
 layout(binding = 0) uniform sampler2D mosaic;
@@ -161,7 +175,7 @@ layout(rgba32f, binding = 0) writeonly uniform highp image2D stats;
 layout(r32f, binding = 1) writeonly uniform highp image2D lowPass;
 uniform ivec2 size;
 float at(ivec2 p, int dy, int dx) {
-    return clamp(texelFetch(mosaic, ivec2(mirror(p.x + dx, size.x), mirror(p.y + dy, size.y)), 0).r, 0.0, 1.0);
+    return max(texelFetch(mosaic, ivec2(mirror(p.x + dx, size.x), mirror(p.y + dy, size.y)), 0).r, 0.0);
 }
 void main() {
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
@@ -208,7 +222,7 @@ layout(r32f, binding = 0) writeonly uniform highp image2D green;
 uniform ivec4 cfa;
 uniform ivec2 size;
 float c_(ivec2 p, int dy, int dx) {
-    return clamp(texelFetch(mosaic, ivec2(mirror(p.x + dx, size.x), mirror(p.y + dy, size.y)), 0).r, 0.0, 1.0);
+    return max(texelFetch(mosaic, ivec2(mirror(p.x + dx, size.x), mirror(p.y + dy, size.y)), 0).r, 0.0);
 }
 float l_(ivec2 p, int dy, int dx) {
     return texelFetch(lowPass, ivec2(mirror(p.x + dx, size.x), mirror(p.y + dy, size.y)), 0).r;
@@ -256,7 +270,7 @@ ivec2 q_(ivec2 p, int dy, int dx) {
     return ivec2(mirror(p.x + dx, size.x), mirror(p.y + dy, size.y));
 }
 float c_(ivec2 p, int dy, int dx) {
-    return clamp(texelFetch(mosaic, q_(p, dy, dx), 0).r, 0.0, 1.0);
+    return max(texelFetch(mosaic, q_(p, dy, dx), 0).r, 0.0);
 }
 float g_(ivec2 p, int dy, int dx) {
     return texelFetch(green, q_(p, dy, dx), 0).r;
