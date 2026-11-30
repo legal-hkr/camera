@@ -831,7 +831,7 @@ void main() {
     /**
      * D45 A: the finished picture through the global color table fitted to the phone's photo (trilinear), then the light the curve left over – the grid's
      * lightness at the place and brightness (trilinear) over ours, at most [stops] either way, weighed by the fade (the small map stretched as OpenCV's
-     * linear resize).
+     * linear resize) – as a change of L* alone, the color's a* and b* kept.
      */
     const val PHONE_APPLY = HEAD + GRID + """
 layout(binding = 0) uniform sampler2D display;
@@ -890,13 +890,28 @@ float fadeAt(ivec2 p) {
     float bottom = mix(texelFetch(fade, ivec2(a.x, b.y), 0).r, texelFetch(fade, ivec2(b.x, b.y), 0).r, f.x);
     return mix(top, bottom, f.y);
 }
+// CIELAB's f and its inverse (OpenCV's float Lab: D65, the sRGB primaries)
+float labF(float t) { return t > 0.008856 ? pow(t, 1.0 / 3.0) : 7.787 * t + 16.0 / 116.0; }
+float labInverse(float f) { return f > 0.206893 ? f * f * f : (f - 16.0 / 116.0) / 7.787; }
+const mat3 TO_XYZ = mat3(0.412453, 0.212671, 0.019334, 0.357580, 0.715160, 0.119193, 0.180423, 0.072169, 0.950227);
+const mat3 FROM_XYZ = mat3(3.240479, -0.969256, 0.055648, -1.53715, 1.875991, -0.204043, -0.498535, 0.041556, 1.057311);
+vec3 linearOf(vec3 c) { return vec3(linearFromSrgb(c.r), linearFromSrgb(c.g), linearFromSrgb(c.b)); }
 void main() {
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
     if (p.x >= size.x || p.y >= size.y) return;
     vec3 c = table(texelFetch(display, p, 0).rgb);
     float y = max(dot(c, LUMA), 1e-3);
     float g = clamp(log2(max(lightness(p, y), 1e-3) / y), -stops, stops);
-    imageStore(dst, p, vec4(clamp(c * exp2(g * fadeAt(p)), 0.0, 1.0), 1.0));
+    vec3 gained = clamp(c * exp2(g * fadeAt(p)), 0.0, 1.0);
+    // The gain's change of L* only, a* and b* kept (on all three channels a darkened red lost its color): L* moves f(Y), and f(X), f(Z) move with it
+    vec3 xyz = TO_XYZ * linearOf(c);
+    float fx = labF(xyz.x / 0.950456);
+    float fy = labF(xyz.y);
+    float fz = labF(xyz.z / 1.088754);
+    float shift = labF((TO_XYZ * linearOf(gained)).y) - fy;
+    vec3 moved = vec3(labInverse(fx + shift) * 0.950456, labInverse(fy + shift), labInverse(fz + shift) * 1.088754);
+    vec3 lin = FROM_XYZ * moved;
+    imageStore(dst, p, vec4(srgb(lin.r), srgb(lin.g), srgb(lin.b), 1.0));
 }
 """
 
