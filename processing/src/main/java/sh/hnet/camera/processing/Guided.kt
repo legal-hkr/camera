@@ -392,11 +392,30 @@ internal object Guided {
      * the colors and the light ([w] × [h]), [photo] the photo's L* on the same grid ([Placement.lightness]) – the finest octave taking the finest
      * fitted one's.
      */
-    fun fitDetail(ours: FloatArray, photo: Sampled, w: Int, h: Int): FloatArray {
+    fun fitDetail(ours: FloatArray, photo: Sampled, w: Int, h: Int): FloatArray = fitDetail(ours, detailPhoto(photo))
+
+    /**
+     * The photo's side of [fitDetail] – where it lies on ours (eroded) and each octave's local amplitude – which doesn't depend on our picture: prepared
+     * on another thread while the GPU tones and finishes ours.
+     */
+    class DetailPhoto internal constructor(val width: Int, val height: Int, internal val valid: BooleanArray, internal val amplitudes: List<FloatArray>)
+
+    /** [DetailPhoto] of the photo's L* on our half-size grid ([Placement.lightness]). */
+    fun detailPhoto(photo: Sampled): DetailPhoto {
+        val w = photo.width
+        val h = photo.height
+        val (_, bp) = Pyramid.build(photo.rgb, w, h, LEVELS - FIT_SHIFT)
+        return DetailPhoto(w, h, erode(photo.inside, w, h, 4), bp.map { amplitude(it) })
+    }
+
+    /** [fitDetail] with the photo's side prepared ([detailPhoto]); [ours] on the same grid. */
+    fun fitDetail(ours: FloatArray, photo: DetailPhoto): FloatArray {
+        val w = photo.width
+        val h = photo.height
+        require(ours.size == w * h) { "Our copy (${ours.size}) isn't the photo's grid ($w × $h)" }
         val levels = LEVELS - FIT_SHIFT
-        val valid = erode(photo.inside, w, h, 4)
+        val valid = photo.valid
         val (go, bo) = Pyramid.build(ours, w, h, levels)
-        val (gp, bp) = Pyramid.build(photo.rgb, w, h, levels)
         val rows = L_CENTERS.size
         val columns = A_CENTERS.size
         // One octave after another (their inner loops use every core; all at once held 80 MB more for little gain)
@@ -406,7 +425,7 @@ internal object Guided {
             val lh = go[j].height
             val vj = nearest(valid, w, h, lw, lh)
             val ro = amplitude(bo[j])
-            val rp = amplitude(bp[j])
+            val rp = photo.amplitudes[j]
             val base = Pyramid.resizeLinear(go[levels - 1], lw, lh)
             val hist = IntArray(rows * columns * HIST)
             var total = 0

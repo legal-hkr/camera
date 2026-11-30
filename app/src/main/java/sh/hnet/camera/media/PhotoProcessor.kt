@@ -126,6 +126,7 @@ class PhotoProcessor(private val context: Context) {
         suspend fun develop(taken: SeriesTaken, orientation: Int, takenAt: Long, mirror: Boolean, progress: (Float) -> Unit): Processed? = withContext(Dispatchers.IO) {
             val into = series ?: return@withContext null
             series = null
+            val started = System.currentTimeMillis()
             try {
                 val gpu = developer() ?: return@withContext null
                 val done = HashSet<String>()
@@ -144,9 +145,15 @@ class PhotoProcessor(private val context: Context) {
                     photoCame -> "phone photo not matched"
                     else -> "phone photo missing"
                 }
-                note = "own ${into.frames}/${into.capacity}" + (if (developed.fallback) ", reference only" else "") + ", $colors, ${(developed.timesMs.values.sum() / 100).toInt() / 10.0} s"
                 progress(DEVELOPING)
+                val encodeStart = System.nanoTime()
                 val (bytes, size) = encode(developed, taken, orientation, mirror)
+                val encodeMs = (System.nanoTime() - encodeStart) / 1e6
+                // D49 (tests only, removed with D35's note): where the time went – from the shot to the development's start (the series and the
+                // queue), each step of the development, the encoding, and from the shot to the encoded photo
+                val steps = developed.timesMs.entries.filter { it.value >= 50 }.joinToString(" ") { "${it.key.removeSuffix("Ms")} ${seconds(it.value)}" }
+                note = "own ${into.frames}/${into.capacity}" + (if (developed.fallback) ", reference only" else "") + ", $colors, ${seconds(developed.timesMs.values.sum())} s" +
+                    " (wait ${seconds((started - takenAt).toDouble())}; $steps; encode ${seconds(encodeMs)}; total ${seconds((System.currentTimeMillis() - takenAt).toDouble())})"
                 // D48: the pair for learning the camera's look offline; never at the photo's cost
                 developed.pair?.let { pair ->
                     val name = "PAIR_" + DateTimeFormatter.ofPattern("yyyyMMdd_HHmmssSSS", Locale.ROOT).format(Instant.ofEpochMilli(takenAt).atZone(ZoneId.systemDefault()))
@@ -287,6 +294,9 @@ class PhotoProcessor(private val context: Context) {
     }
 
     /** What the camera's own EXIF would say of the photo: the phone, when, the exposure, the lens, the orientation, its size; no flash. */
+    /** Milliseconds as seconds with one decimal, for the note. */
+    private fun seconds(ms: Double) = String.format(Locale.ROOT, "%.1f", ms / 1000)
+
     private fun exif(taken: SeriesTaken, orientation: Int, takenAt: Long, size: PixelSize): Map<String, String> = buildMap {
         val zoned = Instant.ofEpochMilli(takenAt).atZone(ZoneId.systemDefault())
         val time = DateTimeFormatter.ofPattern("yyyy:MM:dd HH:mm:ss", Locale.ROOT).format(zoned)

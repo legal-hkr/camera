@@ -223,6 +223,9 @@ internal class Gpu(share: Gpu? = null, private val cache: File? = null) : AutoCl
     /** Waits until the GPU has done everything asked so far (for timing). */
     fun finish() = GLES20.glFinish()
 
+    /** Sends what was asked so far to the GPU without waiting: it works on it while this thread does something else. */
+    fun flush() = GLES20.glFlush()
+
     /**
      * The first GL error since the last call, including one set aside while a program was loaded or stored ([pending]); the others queued are cleared with
      * it – the GL keeps a flag per kind of error, and one left queued came back at the next check as that step's own (a series' frames refused one after

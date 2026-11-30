@@ -5,6 +5,7 @@ import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.Callable
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
@@ -473,7 +474,15 @@ private class Pass(
     }
 
     /** The phone's photo placed on ours ([placement]), sampled on the small copy's grid ([small]), and the tone curve fitted to it. */
-    private class Phone(val placement: Guided.Placement, val small: Guided.Sampled, val linear: FloatArray, val curve: Guided.Curve, val gain: Guided.Curve?)
+    private class Phone(
+        val placement: Guided.Placement,
+        val small: Guided.Sampled,
+        val linear: FloatArray,
+        val curve: Guided.Curve,
+        val gain: Guided.Curve?,
+        /** The photo's side of the detail's fit, prepared on another thread meanwhile (D49). */
+        val detailPhoto: CompletableFuture<Guided.DetailPhoto>,
+    )
 
     /**
      * D48: the photo's pair – our linear small copy and the phone's photo on it, both halved again (2 × 2 means; a cell inside only when all four are),
@@ -511,6 +520,9 @@ private class Pass(
         phone.gain?.let { numbers["gain"] = mapOf("x" to it.x.toList(), "y" to it.y.toList()) }
         colorFit?.let { numbers["colors"] = mapOf("lut" to it.lut.toList(), "light" to it.light.toList(), "gy" to it.gy, "gx" to it.gx) }
         detailTables?.let { numbers["detail"] = it.toList() }
+        // D49: where the time went, step by step and inside the steps
+        numbers["timesMs"] = LinkedHashMap(times)
+        numbers["profileMs"] = LinkedHashMap(profile)
         return PhonePair(w, h, linear, photo, inside, numbers)
     }
 
@@ -534,7 +546,11 @@ private class Pass(
         // D46: the gain map's curve from the photo's own map, where it has one
         val gain = placement.gain(sw, sh)?.let { Guided.fitGain(linear, it, look.gainMaxStops) }
         gain?.let { stats["gainKnots"] = it.x.size.toDouble() }
-        return Phone(placement, sampled, linear, curve, gain)
+        // D49: the photo's L* on the detail's half-size grid and its octaves' amplitudes don't depend on our picture – prepared while the GPU tones
+        // and finishes it (the grid as [downMean] makes our copy)
+        val fit = 1 shl Guided.FIT_SHIFT
+        val detailPhoto = CompletableFuture.supplyAsync { Guided.detailPhoto(placement.lightness(rgb.width / fit, rgb.height / fit)) }
+        return Phone(placement, sampled, linear, curve, gain, detailPhoto)
     }
 
     /**
@@ -676,19 +692,13 @@ private class Pass(
             copy.use { gpu.run(Shaders.DETAIL_LIGHTNESS, cw, ch, samplers = listOf(it), images = listOf(l)) { ints("size", cw, ch) } }
             gpu.read(l, 1)
         }
-        val tables = Guided.fitDetail(ours, phone.placement.lightness(cw, ch), cw, ch)
-        detailTables = tables
-        val cells = Guided.L_CENTERS.size * Guided.A_CENTERS.size
-        // Each octave's mean gain and the smallest (below 1: less detail than ours), for the report
-        for (j in 0 until Guided.LEVELS) stats["detailGain$j"] = tables.copyOfRange(j * cells, (j + 1) * cells).average()
-        stats["detailMin"] = tables.min().toDouble()
-        mark("guide: detail")
         val levels = ArrayList<Texture>()
+        val amplitudes = arrayOfNulls<Texture>(Guided.LEVELS)
         var collapsed: Texture? = null
         try {
+            // D49: the pyramid and each octave's squared amplitude queued on the GPU first – they don't need the tables, and run while the CPU fits them
             levels += gpu.texture(w, h, GLES30.GL_R32F).also { gpu.run(Shaders.DETAIL_LIGHTNESS, w, h, samplers = listOf(display), images = listOf(it)) { ints("size", w, h) } }
             for (l in 1..Guided.LEVELS) levels += pyrDown(levels[l - 1], GLES30.GL_R32F)
-            val base = levels[Guided.LEVELS - 1]
             for (j in Guided.LEVELS - 1 downTo 0) {
                 val level = levels[j]
                 val coarser = levels[j + 1]
@@ -697,9 +707,26 @@ private class Pass(
                     ints("size", level.width, level.height)
                     ints("coarserSize", coarser.width, coarser.height)
                 }
-                val squared = square.use { gauss(it, Guided.AMPLITUDE_SIGMA) }
+                amplitudes[j] = square.use { gauss(it, Guided.AMPLITUDE_SIGMA) }
+            }
+            gpu.flush()
+            val tables = try {
+                Guided.fitDetail(ours, phone.detailPhoto.get())
+            } catch (e: ExecutionException) {
+                throw e.cause ?: e
+            }
+            detailTables = tables
+            val cells = Guided.L_CENTERS.size * Guided.A_CENTERS.size
+            // Each octave's mean gain and the smallest (below 1: less detail than ours), for the report
+            for (j in 0 until Guided.LEVELS) stats["detailGain$j"] = tables.copyOfRange(j * cells, (j + 1) * cells).average()
+            stats["detailMin"] = tables.min().toDouble()
+            mark("guide: detail")
+            val base = levels[Guided.LEVELS - 1]
+            for (j in Guided.LEVELS - 1 downTo 0) {
+                val level = levels[j]
+                val coarser = levels[j + 1]
                 val next = gpu.texture(level.width, level.height, GLES30.GL_R32F)
-                squared.use { s ->
+                amplitudes[j]!!.use { s ->
                     gpu.run(Shaders.DETAIL_COLLAPSE, level.width, level.height, samplers = listOf(level, coarser, collapsed ?: coarser, s, base), images = listOf(next)) {
                         ints("size", level.width, level.height)
                         ints("coarserSize", coarser.width, coarser.height)
@@ -709,6 +736,7 @@ private class Pass(
                         floats("amplitudeAt", Guided.A_CENTERS)
                     }
                 }
+                amplitudes[j] = null
                 collapsed?.close()
                 collapsed = next
             }
@@ -719,6 +747,7 @@ private class Pass(
             return out
         } finally {
             levels.forEach { it.close() }
+            amplitudes.forEach { it?.close() }
             collapsed?.close()
         }
     }
