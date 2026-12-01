@@ -348,8 +348,6 @@ private class Pass(
 
     private var peakBytes = 0L
     private var report: MergeReport? = null
-    private var usedTiles: FloatArray? = null
-    private var tileGrid = 0 to 0
 
     private inline fun <T> timed(name: String, block: () -> T): T {
         mark(name.removeSuffix("Ms"))
@@ -361,26 +359,18 @@ private class Pass(
     }
 
     fun run(): Developed {
-        // A series merged into one normalized mosaic (the frames let go once merged), a single frame only normalized
-        val normalized = if (frames == 1) {
-            timed("normalizeMs") { normalize(raws) }
-        } else {
-            val merged = timed("mergeMs") { Merge(gpu, series, width, height, ::mark).run(raws, pyramids) { reference = it } }
-            meta = series[merged.reference]
-            val report = MergeReport(merged.reference, merged.used, merged.shifts, merged.tiles.first, merged.tiles.second, merged.sharpness)
-            this.report = report
-            stats["reference"] = merged.reference.toDouble()
-            stats["otherFramesUsed"] = merged.used
-            usedTiles = merged.usedTiles
-            tileGrid = merged.tiles
-            raws.close()
-            timed("unplaneMs") { unplane(merged.parities, merged.tiles) }
+        // A series aligned (the reference's flows to every other frame) and merged by Wronski's kernels straight to RGB, a single frame demosaiced
+        val aligned = if (frames == 1) null else timed("alignMs") { Merge(gpu, series, width, height, ::mark).run(raws, pyramids) { reference = it } }
+        val (rgbFull, cells, neutral) = try {
+            aligned?.let { a ->
+                meta = series[a.reference]
+                report = MergeReport(a.reference, 0.0, a.shifts, a.tiles.first, a.tiles.second, a.sharpness)
+                stats["reference"] = a.reference.toDouble()
+            }
+            developRgb(aligned)
+        } finally {
+            aligned?.flows?.close()
         }
-        val (cells, cellsX, cellsY) = timed("cellsMs") { cells(normalized) }
-        val neutral = timed("neutralMs") { neutral(cells, cellsX, cellsY) }
-        val balance = DoubleArray(3) { 1 / neutral[it] }.also { it[1] *= look.green.toDouble() }
-        val matrix = ColorMath.cameraToSrgb(meta, neutral, look)
-        val rgbFull = timed("demosaicMs") { normalized.use { demosaic(it, balance, matrix) } }
         val (cx, cy, cw, ch) = meta.crop.toList()
         val rgb = timed("warpMs") { rgbFull.use { warp(it, cx, cy, cw, ch) } }
 
@@ -445,6 +435,55 @@ private class Pass(
         }
     }
 
+    /**
+     * The picture at the frames' full size (linear, sRGB primaries; the Wronski merge's averaged frames in alpha) with the scene's cells and the
+     * neutral it was balanced to – both from the frame alone (the series' reference). A series is merged by [KernelMerge] from [aligned] (the frames
+     * let go once gathered), a single frame demosaiced by RCD.
+     */
+    private fun developRgb(aligned: Merge.Aligned?): Triple<Texture, FloatArray, DoubleArray> {
+        val normalized = timed("normalizeMs") { normalize(raws, aligned?.reference ?: layer) }
+        val cells = try {
+            timed("cellsMs") { cells(normalized) }
+        } catch (e: Throwable) {
+            normalized.close()
+            throw e
+        }
+        val neutral = timed("neutralMs") { neutral(cells.first, cells.second, cells.third) }
+        val balance = DoubleArray(3) { 1 / neutral[it] }.also { it[1] *= look.green.toDouble() }
+        val matrix = ColorMath.cameraToSrgb(meta, neutral, look)
+        if (aligned == null) return Triple(timed("demosaicMs") { normalized.use { demosaic(it, balance, matrix) } }, cells.first, neutral)
+        normalized.close()
+        val merge = KernelMerge(gpu, series, width, height, ::mark)
+        val (tilesX, tilesY) = aligned.tiles
+        val weights = timed("robustnessMs") { merge.robustness(raws, aligned.flows, aligned.reference, aligned.others, tilesX, tilesY) }
+        try {
+            val used = merge.meanWeight(weights)
+            stats["otherFramesUsed"] = used
+            report = report?.let { MergeReport(it.reference, used, it.shifts, it.tilesX, it.tilesY, it.sharpness) }
+            val precision = timed("precisionMs") {
+                merge.precision(raws, aligned.reference, KernelMerge.Params.bySnr(KernelMerge.snr(aligned.meanLevel, meta)))
+            }
+            precision.use {
+                val prepared = timed("prepareMs") { shadingTexture().use { shading -> merge.prepare(raws, shading, meta.shading != null, balance) } }
+                // Every frame gathered from here on: the raw frames go – once the gathering's program is sure to compile, so a driver's refusal
+                // still leaves them for the reference alone
+                trackPeak()
+                try {
+                    gpu.compile(Shaders.WRONSKI_ACCUMULATE)
+                } catch (e: Throwable) {
+                    prepared.close()
+                    throw e
+                }
+                raws.close()
+                val rgb = prepared.use { timed("gatherMs") { merge.accumulate(it, weights, aligned.flows, precision, aligned.reference, tilesX, tilesY, matrix) } }
+                trackPeak()
+                return Triple(rgb, cells.first, neutral)
+            }
+        } finally {
+            weights.close()
+        }
+    }
+
     /** A finished picture as 8 bits per channel (the diagnostics' copy). */
     private fun toBytes(f: Texture): ByteBuffer {
         val out = gpu.texture(f.width, f.height, GLES30.GL_RGBA8)
@@ -463,16 +502,13 @@ private class Pass(
         val h = rgb.height
         val d = gpu.texture(w, h, GLES30.GL_RGBA16F)
         val n = gpu.texture(w, h, GLES30.GL_R32F)
-        averagedFrames().use { a ->
-            gpu.run(Shaders.TONE_OUT, w, h, samplers = listOf(rgb, curve, a), images = listOf(d, n)) {
-                float("gain", short.toFloat())
-                float("noiseS", meta.noiseS.toFloat())
-                float("noiseO", meta.noiseO.toFloat())
-                float("frames", frames.toFloat())
-                int("perTile", if (a.width > 1 || a.height > 1) 1 else 0)
-                ints("tiles", a.width, a.height)
-                ints("size", w, h)
-            }
+        gpu.run(Shaders.TONE_OUT, w, h, samplers = listOf(rgb, curve), images = listOf(d, n)) {
+            float("gain", short.toFloat())
+            float("noiseS", meta.noiseS.toFloat())
+            float("noiseO", meta.noiseO.toFloat())
+            float("frames", frames.toFloat())
+            int("fromAlpha", if (frames > 1) 1 else 0)
+            ints("size", w, h)
         }
         return d to n
     }
@@ -767,28 +803,6 @@ private class Pass(
     }
 
     /**
-     * How many frames' worth of noise averaging each merge tile really got (the prototype's `effective_frames`: the merge's per-tile use of the other
-     * frames, its weights taken as one average per tile), smoothed (Gaussian σ 1 tile): near a sharp edge the merge may keep the reference, and its
-     * noise is a single frame's there. A 1 × 1 texture when there is no merge.
-     */
-    private fun averagedFrames(): Texture {
-        val used = usedTiles
-        val (tx, ty) = tileGrid
-        if (used == null || frames <= 1 || tx * ty != used.size) return gpu.texture(1, 1, GLES30.GL_R32F)
-        val others = frames - 1
-        val perTile = FloatArray(used.size) { i ->
-            val u = used[i]
-            val factor = ((1 + others * (1 - u)) * (1 + others * (1 - u)) + others * u * u) / (frames.toFloat() * frames)
-            1f / maxOf(factor, 1f / frames)
-        }
-        val blurred = Stats.blur(perTile, tx, ty, 1.0)
-        val out = gpu.texture(tx, ty, GLES30.GL_R32F)
-        val data = ByteBuffer.allocateDirect(blurred.size * 4).order(ByteOrder.nativeOrder()).asFloatBuffer().put(blurred)
-        gpu.upload(out, GLES30.GL_RED, GLES30.GL_FLOAT, data, alignment = 4)
-        return out
-    }
-
-    /**
      * D46: the Ultra HDR gain map from the scene, as the phone makes its own – each 4 × 4 block's linear luminance at the highlights' gain [short]
      * ([scene]) through the curve fitted to the phone's map ([Shaders.GAIN_FROM_SCENE]): what is bright in the scene is boosted, not what the tones
      * made bright in the SDR.
@@ -842,29 +856,14 @@ private class Pass(
         return DoubleArray(3) { shot[it] * (own[it] / shot[it]).pow(weight) }
     }
 
-    /** One frame's normalized mosaic (black off, 0..1). */
-    private fun normalize(raws: Texture): Texture {
+    /** Frame [layer]'s normalized mosaic (black off, 0..1). */
+    private fun normalize(raws: Texture, layer: Int): Texture {
         val out = gpu.texture(width, height, GLES30.GL_R32F)
         gpu.run(Shaders.NORMALIZE, width, height, samplers = listOf(raws), images = listOf(out)) {
             int("layer", layer)
             vec("black", *meta.black)
             float("range", meta.white - meta.black.average().toFloat())
             ints("size", width, height)
-        }
-        return out
-    }
-
-    /** The merge's parity images added back into one mosaic (the images closed). */
-    private fun unplane(parities: List<Texture>, tiles: Pair<Int, Int>): Texture {
-        val out = gpu.texture(width, height, GLES30.GL_R32F)
-        try {
-            gpu.run(Shaders.UNPLANE, width, height, samplers = parities, images = listOf(out)) {
-                int("pad", Merge.PAD)
-                ints("tiles", tiles.first, tiles.second)
-                ints("size", width, height)
-            }
-        } finally {
-            parities.forEach { it.close() }
         }
         return out
     }
@@ -898,15 +897,20 @@ private class Pass(
         return a + (b - a) * (gv - v0)
     }
 
-    private fun demosaic(normalized: Texture, balance: DoubleArray, matrix: DoubleArray): Texture {
-        val mosaic = gpu.texture(width, height, GLES30.GL_R32F)
-        val map = meta.shading
-        val shading = if (map == null) gpu.texture(1, 1, GLES30.GL_RGBA32F) else gpu.texture(map.columns, map.rows, GLES30.GL_RGBA32F).also { t ->
+    /** The lens shading gains of the 2 × 2 positions in a texture's four channels, as the DNG GainMap's grid; 1 × 1 when the frame has none. */
+    private fun shadingTexture(): Texture {
+        val map = meta.shading ?: return gpu.texture(1, 1, GLES30.GL_RGBA32F)
+        return gpu.texture(map.columns, map.rows, GLES30.GL_RGBA32F).also { t ->
             val data = ByteBuffer.allocateDirect(map.rows * map.columns * 16).order(ByteOrder.nativeOrder()).asFloatBuffer()
             for (i in 0 until map.rows * map.columns) for (p in 0 until 4) data.put(map.gains[p][i])
             gpu.upload(t, GLES30.GL_RGBA, GLES30.GL_FLOAT, data)
         }
-        shading.use {
+    }
+
+    private fun demosaic(normalized: Texture, balance: DoubleArray, matrix: DoubleArray): Texture {
+        val mosaic = gpu.texture(width, height, GLES30.GL_R32F)
+        val map = meta.shading
+        shadingTexture().use {
             gpu.run(Shaders.PREPARE, width, height, samplers = listOf(normalized, it), images = listOf(mosaic)) {
                 ints("cfa", *meta.cfa)
                 vec("balance", balance[0].toFloat(), balance[1].toFloat(), balance[2].toFloat())

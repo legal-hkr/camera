@@ -3,19 +3,18 @@ package sh.hnet.camera.processing
 import android.opengl.GLES30
 
 /**
- * A series merged into one mosaic as the computer prototype does it (`pipeline.py`, `align.py`, `merge.py`; HDR+, Hasinoff et al. 2016): the sharpest of
- * the first three frames is the reference, every other frame is aligned to it tile by tile from the coarsest pyramid level to the finest, then each
- * 2 × 2 position's plane is merged in the frequency domain. The result is the merged planes (padded, one per position).
+ * A series aligned for the Wronski merge ([KernelMerge]): the sharpest of the first three frames is the reference (HDR+, Hasinoff et al. 2016, as
+ * the computer prototype's `align.py`), every other frame is aligned to it tile by tile from the coarsest pyramid level to the finest, then each
+ * finest tile's whole-pixel shift is refined to sub-pixel precision ([refine]).
  */
 internal class Merge(private val gpu: Gpu, private val frames: List<FrameMeta>, private val width: Int, private val height: Int, private val mark: (String) -> Unit) {
     /**
-     * The merged series: [parities] (four padded images, one per tile parity, the four positions' planes in their channels – [Shaders.UNPLANE] adds
-     * them), the reference's index, how much of the other frames the tiles used, each other frame's shifts.
+     * The aligned series: the reference's index, each other frame's whole-pixel shifts (for the report), the finest tiles' grid, the first frames'
+     * sharpness, every other frame's [flows] ([refine]; the caller closes them) and the reference gray's mean level ([meanLevel]).
      */
-    class Result(
-        val parities: List<Texture>, val reference: Int, val used: Double, val shifts: List<IntArray>, val tiles: Pair<Int, Int>, val sharpness: List<Double>,
-        /** How much each tile used the other frames (row by row): the development's noise map. */
-        val usedTiles: FloatArray,
+    class Aligned(
+        val reference: Int, val others: List<Int>, val shifts: List<IntArray>, val tiles: Pair<Int, Int>, val sharpness: List<Double>, val flows: Texture,
+        val meanLevel: Double,
     )
 
     private class Level(val factor: Int, val tile: Int, val stride: Int, val radius: Int, val l2: Boolean)
@@ -24,14 +23,12 @@ internal class Merge(private val gpu: Gpu, private val frames: List<FrameMeta>, 
     private val planeHeight = height / 2
     private val paddedWidth = padded(planeWidth)
     private val paddedHeight = padded(planeHeight)
-    /** Each frame's own black level and range (the prototype normalizes each DNG by its own tags). */
-    private fun range(layer: Int) = frames[layer].let { it.white - it.black.average().toFloat() }
 
     /**
      * [chosen] hears the reference as soon as it is known (a failure after it develops that frame alone). [made]: each frame's pyramid already built as
-     * it came ([pyramid] on the upload's context); the merge closes them.
+     * it came ([pyramid] on the upload's context); the alignment closes them.
      */
-    fun run(raws: Texture, made: List<List<Texture>>? = null, chosen: (Int) -> Unit = {}): Result {
+    fun run(raws: Texture, made: List<List<Texture>>? = null, chosen: (Int) -> Unit = {}): Aligned {
         mark("merge: pyramids")
         val pyramids = made?.takeIf { it.size == frames.size } ?: frames.indices.map { pyramid(gpu, raws, it, frames[it], width, height, mark) }
         try {
@@ -42,20 +39,22 @@ internal class Merge(private val gpu: Gpu, private val frames: List<FrameMeta>, 
             val others = frames.indices.filter { it != reference }
             mark("merge: alignment")
             val (tilesX, tilesY) = grid(paddedWidth, paddedHeight, TILE, STRIDE)
-            // Every other frame's finest shifts written straight into one texture (frame a's rows from a × tilesY), which the merge reads
-            val shifts = gpu.texture(tilesX, maxOf(tilesY * others.size, 1), GLES30.GL_RGBA32F)
-            try {
+            // Every other frame's finest shifts written straight into one texture (frame a's rows from a × tilesY), which the refinement reads
+            gpu.texture(tilesX, maxOf(tilesY * others.size, 1), GLES30.GL_RGBA32F).use { shifts ->
                 others.forEachIndexed { a, other -> align(pyramids[reference], pyramids[other], shifts, a * tilesY) }
-                pyramids.flatten().forEach { it.close() }
-                mark("merge: shifts read")
-                val values = gpu.read(shifts, 2)
-                val per = tilesX * tilesY * 2
-                val read = others.indices.map { a -> IntArray(per) { values[a * per + it].toInt() } }
-                mark("merge: frequency domain")
-                val (parities, usedTiles) = merge(raws, shifts, reference, others, tilesX, tilesY)
-                return Result(parities, reference, usedTiles.average(), read, tilesX to tilesY, sharpness, usedTiles)
-            } finally {
-                shifts.close()
+                val grays = pyramids.map { it[0] }
+                val flows = refine(grays, shifts, reference, others, tilesX, tilesY)
+                try {
+                    val level = meanLevel(grays[reference])
+                    mark("merge: shifts read")
+                    val values = gpu.read(shifts, 2)
+                    val per = tilesX * tilesY * 2
+                    val read = others.indices.map { a -> IntArray(per) { values[a * per + it].toInt() } }
+                    return Aligned(reference, others, read, tilesX to tilesY, sharpness, flows, level)
+                } catch (e: Throwable) {
+                    flows.close()
+                    throw e
+                }
             }
         } finally {
             pyramids.flatten().forEach { it.close() }
@@ -83,7 +82,7 @@ internal class Merge(private val gpu: Gpu, private val frames: List<FrameMeta>, 
     }
 
     /** The mean of a frame's (unpadded) gray read inside its padded one: the Wronski merge's parameters follow the reference's SNR. */
-    fun meanLevel(gray: Texture): Double {
+    private fun meanLevel(gray: Texture): Double {
         val rows = gpu.texture(1, planeHeight, GLES30.GL_R32F)
         try {
             gpu.runLines(Shaders.ROW_SUM, planeHeight, samplers = listOf(gray), images = listOf(rows)) {
@@ -137,7 +136,7 @@ internal class Merge(private val gpu: Gpu, private val frames: List<FrameMeta>, 
      * it varies around each tile ([Shaders.FLOW_SPAN]): [grays] are the frames' padded grays (their pyramids' finest levels). The result holds
      * [others]' tiles one frame under another, as [shifts] does: (flow y, flow x, variation, 0) in half-size pixels.
      */
-    fun refine(grays: List<Texture>, shifts: Texture, reference: Int, others: List<Int>, tilesX: Int, tilesY: Int): Texture {
+    private fun refine(grays: List<Texture>, shifts: Texture, reference: Int, others: List<Int>, tilesX: Int, tilesY: Int): Texture {
         mark("merge: flow refinement")
         val refined = gpu.texture(tilesX, maxOf(tilesY * others.size, 1), GLES30.GL_RGBA32F)
         try {
@@ -170,41 +169,6 @@ internal class Merge(private val gpu: Gpu, private val frames: List<FrameMeta>, 
             return flows
         } finally {
             refined.close()
-        }
-    }
-
-    private fun merge(raws: Texture, shifts: Texture, reference: Int, others: List<Int>, tilesX: Int, tilesY: Int): Pair<List<Texture>, FloatArray> {
-        val parities = ArrayList<Texture>()
-        val used = gpu.texture(tilesX, tilesY, GLES30.GL_R32F)
-        try {
-            for (parity in listOf(0 to 0, 1 to 0, 0 to 1, 1 to 1)) {
-                mark("merge: parity")
-                val out = gpu.texture(paddedWidth, paddedHeight, GLES30.GL_RGBA32F)
-                parities += out
-                gpu.runGroups(Shaders.MERGE, (tilesX + 1) / 2, (tilesY + 1) / 2, samplers = listOf(raws, shifts), images = listOf(out, used)) {
-                    ints("parity", parity.first, parity.second)
-                    ints("tiles", tilesX, tilesY)
-                    ints("planeSize", planeWidth, planeHeight)
-                    ints("padded", paddedWidth, paddedHeight)
-                    int("pad", PAD)
-                    int("count", frames.size)
-                    int("referenceLayer", reference)
-                    ints("order", *IntArray(8) { others.getOrElse(it) { 0 } })
-                    vec4s("blacks", FloatArray(32) { frames.getOrNull(it / 4)?.black?.get(it % 4) ?: 0f })
-                    floats("ranges", FloatArray(8) { if (it < frames.size) range(it) else 1f })
-                    // The reference's noise profile, as the prototype's merge takes it
-                    float("noiseS", frames[reference].noiseS.toFloat())
-                    float("noiseO", frames[reference].noiseO.toFloat())
-                    float("temporal", TEMPORAL)
-                    float("spatial", SPATIAL)
-                }
-            }
-            return parities to gpu.read(used, 1)
-        } catch (e: Throwable) {
-            parities.forEach { it.close() }
-            throw e
-        } finally {
-            used.close()
         }
     }
 
@@ -276,10 +240,6 @@ internal class Merge(private val gpu: Gpu, private val frames: List<FrameMeta>, 
         const val TILE = 16
         const val STRIDE = 8
         const val PAD = 8
-
-        /** HDR+'s c: how much difference counts as motion; and the spatial denoising after the merge (the prototype's defaults). */
-        const val TEMPORAL = 8f
-        const val SPATIAL = 1f
 
         /** The grays' blur before the flow's sub-pixel steps (Lafenetre's implementation). */
         private const val FLOW_BLUR = 1.0

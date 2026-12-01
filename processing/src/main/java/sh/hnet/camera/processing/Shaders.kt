@@ -62,38 +62,6 @@ void main() {
 """
 
     /**
-     * The merge's four parity images (each the windowed tiles of one parity, the four positions' planes in its channels, padded) added back into the
-     * normalized mosaic: each pixel takes each parity's value where a tile of that parity covers it.
-     */
-    const val UNPLANE = HEAD + GRID + """
-layout(binding = 0) uniform sampler2D parity00;
-layout(binding = 1) uniform sampler2D parity10;
-layout(binding = 2) uniform sampler2D parity01;
-layout(binding = 3) uniform sampler2D parity11;
-layout(r32f, binding = 0) writeonly uniform highp image2D dst;
-uniform int pad;
-uniform ivec2 tiles;
-uniform ivec2 size;
-bool covered(ivec2 q, int px, int py) {
-    int ox = q.x - 8 * px;
-    int oy = q.y - 8 * py;
-    return ox >= 0 && oy >= 0 && 2 * (ox / 16) + px < tiles.x && 2 * (oy / 16) + py < tiles.y;
-}
-void main() {
-    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
-    if (p.x >= size.x || p.y >= size.y) return;
-    int position = (p.y & 1) * 2 + (p.x & 1);
-    ivec2 q = p / 2 + ivec2(pad);
-    float v = 0.0;
-    if (covered(q, 0, 0)) v += texelFetch(parity00, q, 0)[position];
-    if (covered(q, 1, 0)) v += texelFetch(parity10, q, 0)[position];
-    if (covered(q, 0, 1)) v += texelFetch(parity01, q, 0)[position];
-    if (covered(q, 1, 1)) v += texelFetch(parity11, q, 0)[position];
-    imageStore(dst, p, vec4(v));
-}
-"""
-
-    /**
      * The normalized mosaic sampled as the scene statistics read it: every fourth cell of each 2 × 2 position's plane (the prototype's
      * `mosaic[dy::2, dx::2][::4, ::4]`), the four positions in the four channels.
      */
@@ -110,25 +78,20 @@ void main() {
 }
 """
 
-    /**
-     * The normalized mosaic to the white-balanced one: the lens shading gain of the sample's 2 × 2 position (bilinear on its grid, as the DNG
-     * GainMap), each color by its balance. Clipped to white only where the sensor saturates: near a saturated sample (the 3 × 3 neighborhood's
-     * largest raw level from `SAT_FROM` to `SAT_FULL`, smoothly) the ceiling goes from the sample's own saturation level (shading gain times its
-     * balance – no cut) to the level where the first channel saturates (shading gain times the smallest balance), so blown highlights stay white. A
-     * fixed 1 cut bright places away from the center (shading gains up to 4) and warm ones (balances up to 2.6) far below saturation into
-     * flat-topped patches: a lamp's reflection on a wall came out as a sharp oval.
-     */
-    const val PREPARE = HEAD + GRID + """
-layout(binding = 0) uniform sampler2D normalized;
+    /** [PREPARE]'s and [WRONSKI_PREPARE]'s balance, lens shading and saturation levels. */
+    private const val PREPARE_UNIFORMS = """
 layout(binding = 1) uniform sampler2D shading;
-layout(r32f, binding = 0) writeonly uniform highp image2D dst;
 uniform ivec4 cfa;
 uniform vec3 balance;
 uniform int hasShading;
 uniform ivec2 mapSize;
+uniform ivec2 size;
 const float SAT_FROM = 0.85;
 const float SAT_FULL = 0.98;
-uniform ivec2 size;
+"""
+
+    /** The lens shading gain of pixel [p] at 2 × 2 position [position]: bilinear on its grid, which spans the frame as the DNG GainMap. */
+    private const val SHADING_GAIN = """
 float gainAt(int position, ivec2 p) {
     int dy = p.y & 1;
     int dx = p.x & 1;
@@ -144,6 +107,19 @@ float gainAt(int position, ivec2 p) {
     float b = mix(texelFetch(shading, ivec2(u0, v1), 0)[position], texelFetch(shading, ivec2(u1, v1), 0)[position], fu);
     return mix(a, b, fv);
 }
+"""
+
+    /**
+     * The normalized mosaic to the white-balanced one: the lens shading gain of the sample's 2 × 2 position (bilinear on its grid, as the DNG
+     * GainMap), each color by its balance. Clipped to white only where the sensor saturates: near a saturated sample (the 3 × 3 neighborhood's
+     * largest raw level from `SAT_FROM` to `SAT_FULL`, smoothly) the ceiling goes from the sample's own saturation level (shading gain times its
+     * balance – no cut) to the level where the first channel saturates (shading gain times the smallest balance), so blown highlights stay white. A
+     * fixed 1 cut bright places away from the center (shading gains up to 4) and warm ones (balances up to 2.6) far below saturation into
+     * flat-topped patches: a lamp's reflection on a wall came out as a sharp oval.
+     */
+    const val PREPARE = HEAD + GRID + PREPARE_UNIFORMS + SHADING_GAIN + """
+layout(binding = 0) uniform sampler2D normalized;
+layout(r32f, binding = 0) writeonly uniform highp image2D dst;
 void main() {
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
     if (p.x >= size.x || p.y >= size.y) return;
@@ -1066,28 +1042,12 @@ layout(r32f, binding = 1) writeonly uniform highp image2D noise;
 uniform float gain;
 uniform float noiseS;
 uniform float noiseO;
-layout(binding = 2) uniform sampler2D averaged;
 uniform float frames;
-uniform int perTile;
-uniform ivec2 tiles;
+uniform int fromAlpha;
 uniform ivec2 size;
-// The frames each place really averaged: the merge's tiles' map stretched over the picture as OpenCV's linear resize does (half-pixel centers)
+// The frames each place really averaged: the Wronski merge's count, carried in the picture's alpha through the warp, else the series' frames
 float averagedAt(ivec2 p) {
-    if (perTile == 0) return frames;
-    vec2 at = (vec2(p) + 0.5) * vec2(tiles) / vec2(size) - 0.5;
-    vec2 base = floor(at);
-    vec2 f = at - base;
-    ivec2 i0 = ivec2(base);
-    ivec2 a = clamp(i0, ivec2(0), tiles - 1);
-    ivec2 b = clamp(i0 + 1, ivec2(0), tiles - 1);
-    // OpenCV holds the edge: before the first center the first value, past the last the last
-    if (at.x < 0.0) f.x = 0.0;
-    if (at.y < 0.0) f.y = 0.0;
-    if (i0.x >= tiles.x - 1) f.x = 0.0;
-    if (i0.y >= tiles.y - 1) f.y = 0.0;
-    float top = mix(texelFetch(averaged, ivec2(a.x, a.y), 0).r, texelFetch(averaged, ivec2(b.x, a.y), 0).r, f.x);
-    float bottom = mix(texelFetch(averaged, ivec2(a.x, b.y), 0).r, texelFetch(averaged, ivec2(b.x, b.y), 0).r, f.x);
-    return mix(top, bottom, f.y);
+    return fromAlpha != 0 ? max(texelFetch(rgb, p, 0).a, 1.0) : frames;
 }
 void main() {
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
@@ -2003,184 +1963,135 @@ void main() {
 """
 
     /**
-     * HDR+'s robust merge (the prototype's `merge`) of all four mosaic positions' planes at once (one per channel), one 16 × 16 work group per tile of
-     * one parity: the reference's tile and each alternate's (moved by its shift, reads clamped to the padded plane) to the frequency domain (a 16 × 16 DFT
-     * in shared memory); where a coefficient differs from the reference's by more than the noise explains the reference's wins; the mean of all, HDR+'s
-     * spatial shrinkage of what the merged tile's remaining noise explains, back to pixels, the sin² window. Tiles of one parity don't overlap and each
-     * pixel lies in one tile of each parity, so each parity writes its own image and [UNPLANE] adds the four. Also how much of the other frames the tile
-     * used.
-     *
-     * GLSL ES 3.10 allows `barrier()` only outside any control flow and before any return in `main`, so the frames' loop and the sums over the group are
-     * written out here (the reference and seven alternates, unused ones weighed 0), and groups beyond the grid read a valid tile and store nothing.
+     * A frame's mosaic as the Wronski merge gathers it, [PREPARE]'s per sample (lens shading, balance, clipped to white only near saturated samples)
+     * straight from the raw samples of frame [layer], one Bayer quad per texel – its four 2 × 2 positions row by row in the channels – in half floats
+     * (a relative step of 1/2048, far below the sensor's noise), into the frames' stack [row] rows down.
      */
-    val MERGE: String = HEAD + """
-layout(local_size_x = 16, local_size_y = 16) in;
+    const val WRONSKI_PREPARE = HEAD + GRID + PREPARE_UNIFORMS + SHADING_GAIN + """
 layout(binding = 0) uniform usampler2DArray raws;
-layout(binding = 1) uniform sampler2D shifts;
-layout(rgba32f, binding = 0) writeonly uniform highp image2D merged;
-layout(r32f, binding = 1) writeonly uniform highp image2D used;
-uniform ivec2 parity;
-uniform ivec2 tiles;
-uniform ivec2 planeSize;
-uniform ivec2 padded;
-uniform int pad;
-uniform int count;
-uniform int referenceLayer;
-uniform int order[8];
-uniform vec4 blacks[8];
-uniform float ranges[8];
-uniform float noiseS;
-uniform float noiseO;
-uniform float temporal;
-uniform float spatial;
-shared vec4 sRe[16][16];
-shared vec4 sIm[16][16];
-shared vec4 sSum[256];
-// cos and sin of 2πk/16: every angle of a 16-point DFT is one of them (k = product mod 16)
-const float C16[16] = float[16](1.0, 0.9238795325, 0.7071067812, 0.3826834324, 0.0, -0.3826834324, -0.7071067812, -0.9238795325, -1.0, -0.9238795325,
-    -0.7071067812, -0.3826834324, 0.0, 0.3826834324, 0.7071067812, 0.9238795325);
-const float S16[16] = float[16](0.0, 0.3826834324, 0.7071067812, 0.9238795325, 1.0, 0.9238795325, 0.7071067812, 0.3826834324, 0.0, -0.3826834324,
-    -0.7071067812, -0.9238795325, -1.0, -0.9238795325, -0.7071067812, -0.3826834324);
-// The four positions' samples of one padded plane pixel, normalized by the frame's own black level and range
-vec4 sampleAt(int layer, int py, int px) {
-    py = clamp(py, 0, padded.y - 1);
-    px = clamp(px, 0, padded.x - 1);
-    ivec2 base = ivec2(mirror(px - pad, planeSize.x), mirror(py - pad, planeSize.y)) * 2;
-    vec4 raw = vec4(float(texelFetch(raws, ivec3(base, layer), 0).r), float(texelFetch(raws, ivec3(base + ivec2(1, 0), layer), 0).r),
-        float(texelFetch(raws, ivec3(base + ivec2(0, 1), layer), 0).r), float(texelFetch(raws, ivec3(base + ivec2(1, 1), layer), 0).r));
-    return (raw - blacks[layer]) / ranges[layer];
+layout(rgba16f, binding = 0) writeonly uniform highp image2D dst;
+uniform int layer;
+uniform vec4 black;
+uniform float range;
+uniform int row;
+float sampleAt(ivec2 p) {
+    p = clamp(p, ivec2(0), size - 1);
+    return (float(texelFetch(raws, ivec3(p, layer), 0).r) - black[(p.y & 1) * 2 + (p.x & 1)]) / range;
 }
 void main() {
-    ivec2 tile = ivec2(gl_WorkGroupID.xy) * 2 + parity;
-    bool inside = tile.x < tiles.x && tile.y < tiles.y;
-    ivec2 safe = min(tile, tiles - 1);
-    int i = int(gl_LocalInvocationID.x);
-    int j = int(gl_LocalInvocationID.y);
-    int index = j * 16 + i;
-    int ys = safe.y * 8;
-    int xs = safe.x * 8;
-    sSum[index] = sampleAt(referenceLayer, ys + j, xs + i);
-    barrier();
-""" + groupSum() + """
-    vec4 mean = sSum[0] / 256.0;
-    vec4 variance = max(noiseS * max(mean, vec4(0.0)) + noiseO, vec4(1e-10)) * 256.0;
-    barrier();
-    vec4 referenceRe = vec4(0.0);
-    vec4 referenceIm = vec4(0.0);
-    vec4 totalRe = vec4(0.0);
-    vec4 totalIm = vec4(0.0);
-    vec4 weights = vec4(0.0);
-    // Per coefficient: how much the reference stood in for the others (Σa) and Σ(1 − a)² – the merged coefficient's own remaining noise
-    vec4 kept = vec4(0.0);
-    vec4 takenSq = vec4(0.0);
-""" + (-1..6).joinToString("") { slot -> mergeSlot(slot) } + """
-    float n = float(count);
-    totalRe /= n;
-    totalIm /= n;
-    if (spatial > 0.0) {
-        float fy = float(j < 8 ? j : j - 16) / 16.0;
-        float fx = float(i < 8 ? i : i - 16) / 16.0;
-        float radius = sqrt(fy * fy + fx * fx) * 16.0;
-        vec4 power = totalRe * totalRe + totalIm * totalIm;
-        // The noise this coefficient really kept (28 Nov 2026): where the others were turned down a single frame's noise stayed, not variance / n
-        vec4 remaining = variance * ((1.0 + kept) * (1.0 + kept) + takenSq) / (n * n);
-        vec4 residual = spatial * remaining * (radius / 16.0 * 4.0 + 0.25);
-        vec4 shrink = power / (power + residual);
-        totalRe *= shrink;
-        totalIm *= shrink;
+    ivec2 q = ivec2(gl_GlobalInvocationID.xy);
+    if (q.x >= size.x / 2 || q.y >= size.y / 2) return;
+    // The quad's 4 × 4 neighbourhood: every 3 × 3 the four samples need
+    float v[16];
+    for (int y = 0; y < 4; y++) for (int x = 0; x < 4; x++) v[y * 4 + x] = sampleAt(q * 2 + ivec2(x - 1, y - 1));
+    float smallest = min(balance.r, min(balance.g, balance.b));
+    vec4 out4;
+    for (int position = 0; position < 4; position++) {
+        int px = position & 1;
+        int py = position >> 1;
+        ivec2 p = q * 2 + ivec2(px, py);
+        float gain = hasShading != 0 ? gainAt(position, p) : 1.0;
+        float own = balance[cfa[position]];
+        float near = 0.0;
+        for (int dy = 0; dy < 3; dy++) for (int dx = 0; dx < 3; dx++) near = max(near, v[(py + dy) * 4 + px + dx]);
+        float white = smoothstep(SAT_FROM, SAT_FULL, near);
+        out4[position] = min(v[(py + 1) * 4 + px + 1] * gain * own, gain * mix(own, smallest, white));
     }
-    // Back to pixels: along columns (row frequencies), then along rows; the real part, over 256
-    sRe[j][i] = totalRe;
-    sIm[j][i] = totalIm;
-    barrier();
-    vec4 re = vec4(0.0);
-    vec4 im = vec4(0.0);
-    for (int l = 0; l < 16; l++) {
-        int k = (l * j) & 15;
-        re += sRe[l][i] * C16[k] - sIm[l][i] * S16[k];
-        im += sRe[l][i] * S16[k] + sIm[l][i] * C16[k];
-    }
-    barrier();
-    sRe[j][i] = re;
-    sIm[j][i] = im;
-    barrier();
-    vec4 value = vec4(0.0);
-    for (int f = 0; f < 16; f++) {
-        int k = (f * i) & 15;
-        value += sRe[j][f] * C16[k] - sIm[j][f] * S16[k];
-    }
-    value /= 256.0;
-    float wy = sin(3.141592653589793 * (float(j) + 0.5) / 16.0);
-    float wx = sin(3.141592653589793 * (float(i) + 0.5) / 16.0);
-    if (inside) imageStore(merged, ivec2(xs + i, ys + j), value * (wy * wy * wx * wx));
-    // How much of the other frames the tile used: per plane (alternates − their summed weights over numpy's rfft2 coefficients / 144) / alternates
-    barrier();
-    sSum[index] = weights;
-    barrier();
-""" + groupSum() + """
-    if (index == 0 && inside) {
-        float others = float(count - 1);
-        vec4 perPlane = count > 1 ? (others - sSum[0] / 144.0) / others : vec4(0.0);
-        imageStore(used, tile, vec4((perPlane.x + perPlane.y + perPlane.z + perPlane.w) * 0.25));
-    }
+    imageStore(dst, ivec2(q.x, q.y + row), out4);
 }
 """
 
-    /** The work group's 256 `sSum` values summed into `sSum[0]` (a tree, its barriers outside any control flow). */
-    private fun groupSum(): String = (7 downTo 0).joinToString("") { step ->
-        val half = 1 shl step
-        "    if (index < $half) sSum[index] += sSum[index + $half];\n    barrier();\n"
-    }
-
     /**
-     * One frame of the merge's loop ([slot] −1 the reference, 0..6 the alternates in [order]) at the top level of `main` (barriers allowed): its tile's
-     * four planes, their 16 × 16 DFTs (rows, then columns; this thread keeps coefficient (row frequency j, column frequency i)), its part of the sum
-     * and of the used share (column frequencies 0..8, numpy's rfft2 half).
+     * The Wronski merge's gathering (Wronski et al. 2019; as Lafenetre's implementation and the prototype's `merge`): each output pixel's color from
+     * the Bayer samples of every frame – each frame moved by its flow (the tiles' flows bilinear at the pixel's quad, in full-size pixels), the 3 × 3
+     * samples nearest the moved pixel weighted by the reference's kernel at the pixel (its precision matrix bilinear between the quads; on the
+     * reference [fallback] times wider where the frames together averaged less than [frameT]) times the frame's robustness there – then the color
+     * matrix. Writes (sRGB-primaries linear RGB, the frames' worth averaged): the averaged count rides along through [WARP] to the noise map.
+     * [frames] at most 16; [prepared] holds every frame ([WRONSKI_PREPARE]), [weights] and [flows] the alternates in their order (the frames but
+     * [reference]).
      */
-    private fun mergeSlot(slot: Int): String {
-        val n = if (slot < 0) "R" else "$slot"
-        val read = if (slot < 0) {
-            "    vec4 v$n = sampleAt(referenceLayer, ys + j, xs + i);\n"
+    const val WRONSKI_ACCUMULATE = HEAD + GRID + """
+layout(binding = 0) uniform sampler2D prepared;
+layout(binding = 1) uniform sampler2D weights;
+layout(binding = 2) uniform sampler2D flows;
+layout(binding = 3) uniform sampler2D kernels;
+layout(rgba16f, binding = 0) writeonly uniform highp image2D dst;
+uniform ivec2 size;
+uniform ivec2 tiles;
+uniform int stride;
+uniform int frames;
+uniform int reference;
+uniform ivec4 cfa;
+uniform mat3 matrix;
+uniform float frameT;
+uniform float fallback;
+// A quad texture's value at quad coordinates [at] (bilinear, the edge repeated) in the block of [quads] from row [top] on
+vec4 quadAt(sampler2D t, vec2 at, int top, ivec2 quads) {
+    vec2 corner = floor(at);
+    vec2 f = at - corner;
+    ivec2 c = ivec2(corner);
+    ivec2 a = clamp(c, ivec2(0), quads - 1);
+    ivec2 b = clamp(c + 1, ivec2(0), quads - 1);
+    vec4 upper = mix(texelFetch(t, ivec2(a.x, a.y + top), 0), texelFetch(t, ivec2(b.x, a.y + top), 0), f.x);
+    vec4 lower = mix(texelFetch(t, ivec2(a.x, b.y + top), 0), texelFetch(t, ivec2(b.x, b.y + top), 0), f.x);
+    return mix(upper, lower, f.y);
+}
+// The tiles' centers lie every stride quads from quad 0 ([Merge]'s TILE / 2 equals its PAD)
+vec2 flowAt(vec2 at, int row) {
+    vec2 t = clamp(at / float(stride), vec2(0.0), vec2(tiles - 1));
+    ivec2 c = ivec2(floor(t));
+    ivec2 n = min(c + 1, tiles - 1);
+    vec2 f = t - vec2(c);
+    vec2 upper = mix(texelFetch(flows, ivec2(c.x, c.y + row), 0).xy, texelFetch(flows, ivec2(n.x, c.y + row), 0).xy, f.x);
+    vec2 lower = mix(texelFetch(flows, ivec2(c.x, n.y + row), 0).xy, texelFetch(flows, ivec2(n.x, n.y + row), 0).xy, f.x);
+    return mix(upper, lower, f.y);
+}
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= size.x || p.y >= size.y) return;
+    ivec2 quads = size / 2;
+    // Quad centers lie half a pixel inside each 2 × 2 block
+    vec2 at = (vec2(p) - 0.5) / 2.0;
+    vec3 kernel = quadAt(kernels, at, 0, quads).xyz;
+    float robust[16];
+    float averaged = 1.0;
+    for (int f = 0; f < frames; f++) {
+        if (f == reference) continue;
+        int a = f < reference ? f : f - 1;
+        robust[f] = quadAt(weights, at, a * quads.y, quads).r;
+        averaged += robust[f];
+    }
+    vec3 num = vec3(0.0);
+    vec3 den = vec3(0.0);
+    for (int f = 0; f < frames; f++) {
+        vec2 moved = vec2(p);
+        float r = 1.0;
+        vec3 k = kernel;
+        if (f == reference) {
+            if (averaged < frameT) k /= fallback;
         } else {
-            "    float active$n = $slot < count - 1 ? 1.0 : 0.0;\n" +
-                "    vec2 shift$n = texelFetch(shifts, ivec2(safe.x, safe.y + min($slot, max(count - 2, 0)) * tiles.y), 0).xy;\n" +
-                "    vec4 v$n = sampleAt(order[$slot], ys + j + int(shift$n.x), xs + i + int(shift$n.y));\n"
+            int a = f < reference ? f : f - 1;
+            moved += 2.0 * flowAt(at, a * tiles.y).yx;
+            r = robust[f];
         }
-        val combine = if (slot < 0) {
-            "    referenceRe = cRe$n;\n    referenceIm = cIm$n;\n    totalRe = cRe$n;\n    totalIm = cIm$n;\n"
-        } else {
-            "    vec4 dRe$n = referenceRe - cRe$n;\n" +
-                "    vec4 dIm$n = referenceIm - cIm$n;\n" +
-                "    vec4 power$n = dRe$n * dRe$n + dIm$n * dIm$n;\n" +
-                "    vec4 weight$n = active$n * power$n / (power$n + temporal * variance);\n" +
-                "    totalRe += active$n * (cRe$n + weight$n * dRe$n);\n" +
-                "    totalIm += active$n * (cIm$n + weight$n * dIm$n);\n" +
-                "    kept += weight$n;\n" +
-                "    takenSq += active$n * (1.0 - weight$n) * (1.0 - weight$n);\n" +
-                "    if (i <= 8) weights += weight$n;\n"
+        ivec2 c = ivec2(roundEven(moved));
+        for (int dy = -1; dy <= 1; dy++) {
+            for (int dx = -1; dx <= 1; dx++) {
+                ivec2 s = c + ivec2(dx, dy);
+                if (s.x < 0 || s.y < 0 || s.x >= size.x || s.y >= size.y) continue;
+                vec2 d = vec2(s) - moved;
+                float q = k.x * d.x * d.x + k.y * d.y * d.y + 2.0 * k.z * d.x * d.y;
+                float w = r * exp(-0.5 * max(q, 0.0));
+                int position = (s.y & 1) * 2 + (s.x & 1);
+                int channel = cfa[position];
+                num[channel] += w * texelFetch(prepared, ivec2(s.x >> 1, (s.y >> 1) + f * quads.y), 0)[position];
+                den[channel] += w;
+            }
         }
-        return read + """
-    sRe[j][i] = v$n;
-    barrier();
-    vec4 rowRe$n = vec4(0.0);
-    vec4 rowIm$n = vec4(0.0);
-    for (int x = 0; x < 16; x++) {
-        int k = (i * x) & 15;
-        rowRe$n += sRe[j][x] * C16[k];
-        rowIm$n -= sRe[j][x] * S16[k];
     }
-    barrier();
-    sRe[j][i] = rowRe$n;
-    sIm[j][i] = rowIm$n;
-    barrier();
-    vec4 cRe$n = vec4(0.0);
-    vec4 cIm$n = vec4(0.0);
-    for (int y = 0; y < 16; y++) {
-        int k = (j * y) & 15;
-        cRe$n += sRe[y][i] * C16[k] + sIm[y][i] * S16[k];
-        cIm$n += sIm[y][i] * C16[k] - sRe[y][i] * S16[k];
-    }
-    barrier();
-""" + combine
-    }
+    // A sharp kernel across an edge leaves a color of a still series weights near 1e-17 – still a color, not a hole (full floats down to 1e-38)
+    vec3 rgb = num / max(den, vec3(1e-30));
+    imageStore(dst, p, vec4(max(matrix * rgb, vec3(0.0)), averaged));
+}
+"""
 }

@@ -355,9 +355,13 @@ class PhotoProcessor(private val context: Context) {
         /** The development's share of the whole (encoding the JPEG is the rest). */
         const val DEVELOPING = 0.9f
 
-        /** Where each step of the development starts, as a share of it (from the steps' times on the Pixel 9 Pro). */
+        /**
+         * Where each step of the development starts, as a share of it (from the steps' times on the Pixel 9 Pro; the Wronski merge's – align to
+         * gather – estimated until measured).
+         */
         val STEPS = mapOf(
-            "merge" to 0.02f, "unplane" to 0.33f, "normalize" to 0.33f, "cells" to 0.34f, "neutral" to 0.36f, "demosaic" to 0.37f, "warp" to 0.39f,
+            "align" to 0.02f, "normalize" to 0.14f, "cells" to 0.15f, "neutral" to 0.16f, "demosaic" to 0.17f, "robustness" to 0.17f,
+            "precision" to 0.24f, "prepare" to 0.26f, "gather" to 0.29f, "warp" to 0.39f,
             "exposure" to 0.40f, "place" to 0.41f, "fusion" to 0.42f, "curve" to 0.46f, "tone" to 0.64f, "finish" to 0.66f, "guide" to 0.88f, "output" to 0.95f,
         )
     }

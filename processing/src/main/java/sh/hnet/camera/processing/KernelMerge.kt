@@ -122,6 +122,78 @@ internal class KernelMerge(private val gpu: Gpu, private val frames: List<FrameM
         }
     }
 
+    /**
+     * Every frame's mosaic as the gathering takes it ([Shaders.WRONSKI_PREPARE]: lens shading from [shading] – a 1 × 1 texture when the frames have
+     * none –, [balance] per color, clipped to white near saturated samples), the frames one under another by their index. RGBA16F; the caller closes
+     * it.
+     */
+    fun prepare(raws: Texture, shading: Texture, hasShading: Boolean, balance: DoubleArray): Texture {
+        mark("kernel merge: prepare")
+        val stacked = quadHeight * frames.size
+        require(stacked <= gpu.maxTextureSize) { "${frames.size} frames won't fit one texture ($stacked rows, at most ${gpu.maxTextureSize})" }
+        val out = gpu.texture(quadWidth, stacked, GLES30.GL_RGBA16F)
+        try {
+            frames.forEachIndexed { layer, meta ->
+                gpu.run(Shaders.WRONSKI_PREPARE, quadWidth, quadHeight, samplers = listOf(raws, shading), images = listOf(out)) {
+                    int("layer", layer)
+                    vec("black", *meta.black)
+                    float("range", meta.white - meta.black.average().toFloat())
+                    ints("cfa", *meta.cfa)
+                    vec("balance", balance[0].toFloat(), balance[1].toFloat(), balance[2].toFloat())
+                    int("hasShading", if (hasShading) 1 else 0)
+                    ints("mapSize", shading.width, shading.height)
+                    ints("size", quadWidth * 2, quadHeight * 2)
+                    int("row", layer * quadHeight)
+                }
+            }
+            return out
+        } catch (e: Throwable) {
+            out.close()
+            throw e
+        }
+    }
+
+    /**
+     * The merged picture ([Shaders.WRONSKI_ACCUMULATE]): linear RGB in sRGB primaries by [matrix] (camera to sRGB, row by row), the frames' worth
+     * each pixel averaged in alpha. RGBA16F at the frames' full size; the caller closes it.
+     */
+    fun accumulate(prepared: Texture, weights: Texture, flows: Texture, precision: Texture, reference: Int, tilesX: Int, tilesY: Int, matrix: DoubleArray): Texture {
+        mark("kernel merge: gathering")
+        require(frames.size <= MAX_FRAMES) { "${frames.size} frames, the gathering takes at most $MAX_FRAMES" }
+        val out = gpu.texture(quadWidth * 2, quadHeight * 2, GLES30.GL_RGBA16F)
+        try {
+            gpu.run(Shaders.WRONSKI_ACCUMULATE, out.width, out.height, samplers = listOf(prepared, weights, flows, precision), images = listOf(out)) {
+                ints("size", out.width, out.height)
+                ints("tiles", tilesX, tilesY)
+                int("stride", Merge.STRIDE)
+                int("frames", frames.size)
+                int("reference", reference)
+                ints("cfa", *frames[reference].cfa)
+                mat3("matrix", FloatArray(9) { matrix[it].toFloat() })
+                float("frameT", FRAME_T)
+                float("fallback", FALLBACK)
+            }
+            return out
+        } catch (e: Throwable) {
+            out.close()
+            throw e
+        }
+    }
+
+    /** The alternates' mean robustness ([weights] as [robustness] gives them): how much of the other frames the merge used. */
+    fun meanWeight(weights: Texture): Double {
+        val rows = gpu.texture(1, weights.height, GLES30.GL_R32F)
+        try {
+            gpu.runLines(Shaders.ROW_SUM, weights.height, samplers = listOf(weights), images = listOf(rows)) {
+                ints("size", weights.width, weights.height)
+                ints("origin", 0, 0)
+            }
+            return gpu.read(rows, 1).sumOf { it.toDouble() } / (weights.width.toDouble() * weights.height)
+        } finally {
+            rows.close()
+        }
+    }
+
     /** Frame [layer]'s guide ([Shaders.WRONSKI_GUIDE]) into [into], else into a new texture the caller closes. */
     private fun guide(raws: Texture, layer: Int, into: Texture? = null): Texture {
         val out = into ?: gpu.texture(quadWidth, quadHeight, GLES30.GL_RGBA32F)
@@ -169,5 +241,12 @@ internal class KernelMerge(private val gpu: Gpu, private val frames: List<FrameM
         private const val BOOST = 6f
         private const val STRUCTURE = 5f
         private const val MIN_VARIATION = 1e-4f
+
+        /** Lafenetre's fallback: where the frames together averaged less than [FRAME_T], the reference's kernel [FALLBACK] times wider. */
+        private const val FRAME_T = 4f
+        private const val FALLBACK = 2f
+
+        /** The gathering's frames at most (its per-pixel robustness array). */
+        const val MAX_FRAMES = 16
     }
 }

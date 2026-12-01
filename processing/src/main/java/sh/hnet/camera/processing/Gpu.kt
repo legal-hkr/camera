@@ -35,6 +35,11 @@ internal class Gpu(share: Gpu? = null, private val cache: File? = null) : AutoCl
     /** Programs compiled (or loaded) ahead of their first use; one the driver refuses is left for its step to fail on (and fall back). */
     fun prepare(sources: List<String>) = sources.forEach { runCatching { program(it) } }
 
+    /** A program compiled (or loaded) now, so a driver's refusal comes before a step that can't be undone. */
+    fun compile(source: String) {
+        program(source)
+    }
+
     init {
         check(EGL14.eglInitialize(display, IntArray(1), 0, IntArray(1), 0)) { "EGL not initialized" }
         var made: android.opengl.EGLContext = EGL14.EGL_NO_CONTEXT
