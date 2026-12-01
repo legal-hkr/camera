@@ -356,13 +356,13 @@ class PhotoProcessor(private val context: Context) {
         const val DEVELOPING = 0.9f
 
         /**
-         * Where each step of the development starts, as a share of it (from the steps' times on the Pixel 9 Pro; the Wronski merge's – align to
-         * gather – estimated until measured).
+         * Where each step of the development starts, as a share of it (from the steps' times of nine series on the Pixel 9 Pro with the Wronski merge,
+         * 1 Dec 2026; a single frame's cells, neutral and demosaic take the merge's place).
          */
         val STEPS = mapOf(
-            "align" to 0.02f, "normalize" to 0.14f, "cells" to 0.15f, "neutral" to 0.16f, "demosaic" to 0.17f, "robustness" to 0.17f,
-            "precision" to 0.24f, "prepare" to 0.26f, "gather" to 0.29f, "warp" to 0.39f,
-            "exposure" to 0.40f, "place" to 0.41f, "fusion" to 0.42f, "curve" to 0.46f, "tone" to 0.64f, "finish" to 0.66f, "guide" to 0.88f, "output" to 0.95f,
+            "align" to 0.02f, "normalize" to 0.19f, "cells" to 0.20f, "neutral" to 0.20f, "demosaic" to 0.20f, "robustness" to 0.20f,
+            "precision" to 0.23f, "prepare" to 0.23f, "gather" to 0.26f, "warp" to 0.28f,
+            "exposure" to 0.29f, "place" to 0.31f, "fusion" to 0.46f, "curve" to 0.47f, "tone" to 0.54f, "finish" to 0.55f, "guide" to 0.68f, "output" to 0.98f,
         )
     }
 }
