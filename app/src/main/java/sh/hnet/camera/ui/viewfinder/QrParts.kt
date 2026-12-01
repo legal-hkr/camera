@@ -79,10 +79,10 @@ fun QrMarks(corners: List<Point>, modifier: Modifier = Modifier) {
 
 @DrawableRes
 fun qrIcon(content: QrContent) = when (content) {
-    is QrContent.Link -> R.drawable.ic_link_outlined
-    is QrContent.Wifi -> R.drawable.ic_wifi_outlined
-    is QrContent.Text -> R.drawable.ic_notes_outlined
-    is QrContent.Contact -> R.drawable.ic_contact_page_outlined
+    is QrContent.Link -> R.drawable.ic_link
+    is QrContent.Wifi -> R.drawable.ic_wifi
+    is QrContent.Text -> R.drawable.ic_notes
+    is QrContent.Contact -> R.drawable.ic_contact_page
 }
 
 /** The suggestion chip's words for a code: the link's domain, the network's name, the text's first words. */
@@ -146,8 +146,8 @@ fun QrSheet(content: QrContent, locked: Boolean, onDismiss: () -> Unit, onNoApp:
             FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 when (content) {
                     is QrContent.Link -> {
-                        OutlinedButton(onClick = { copy(context, content.raw.trim(), sensitive = false) }) { ButtonContent(R.drawable.ic_content_copy_outlined, stringResource(R.string.button_copy)) }
-                        OutlinedButton(onClick = { gated { share(context, content.raw.trim()) } }) { ButtonContent(R.drawable.ic_share_outlined, stringResource(R.string.button_share)) }
+                        OutlinedButton(onClick = { copy(context, content.raw.trim(), sensitive = false) }) { ButtonContent(R.drawable.ic_content_copy, stringResource(R.string.button_copy)) }
+                        OutlinedButton(onClick = { gated { share(context, content.raw.trim()) } }) { ButtonContent(R.drawable.ic_share, stringResource(R.string.button_share)) }
                         Button(onClick = {
                             gated {
                                 try {
@@ -157,19 +157,19 @@ fun QrSheet(content: QrContent, locked: Boolean, onDismiss: () -> Unit, onNoApp:
                                     onNoApp()
                                 }
                             }
-                        }) { ButtonContent(R.drawable.ic_open_in_new_outlined, stringResource(R.string.button_open)) }
+                        }) { ButtonContent(R.drawable.ic_open_in_new, stringResource(R.string.button_open)) }
                     }
                     is QrContent.Contact -> {
-                        OutlinedButton(onClick = { gated { contactFile(context, content)?.let { share(context, it) } } }) { ButtonContent(R.drawable.ic_share_outlined, stringResource(R.string.button_share)) }
-                        Button(onClick = { gated { if (addContact(context, content)) onDismiss() else onNoContactsApp() } }) { ButtonContent(R.drawable.ic_person_add_outlined, stringResource(R.string.button_add_contact)) }
+                        OutlinedButton(onClick = { gated { contactFile(context, content)?.let { share(context, it) } } }) { ButtonContent(R.drawable.ic_share, stringResource(R.string.button_share)) }
+                        Button(onClick = { gated { if (addContact(context, content)) onDismiss() else onNoContactsApp() } }) { ButtonContent(R.drawable.ic_person_add, stringResource(R.string.button_add_contact)) }
                     }
                     is QrContent.Text -> {
-                        OutlinedButton(onClick = { copy(context, content.raw, sensitive = false) }) { ButtonContent(R.drawable.ic_content_copy_outlined, stringResource(R.string.button_copy)) }
-                        Button(onClick = { gated { share(context, content.raw) } }) { ButtonContent(R.drawable.ic_share_outlined, stringResource(R.string.button_share)) }
+                        OutlinedButton(onClick = { copy(context, content.raw, sensitive = false) }) { ButtonContent(R.drawable.ic_content_copy, stringResource(R.string.button_copy)) }
+                        Button(onClick = { gated { share(context, content.raw) } }) { ButtonContent(R.drawable.ic_share, stringResource(R.string.button_share)) }
                     }
                     is QrContent.Wifi -> {
                         content.password?.let { password ->
-                            OutlinedButton(onClick = { copy(context, password, sensitive = true) }) { ButtonContent(R.drawable.ic_content_copy_outlined, stringResource(R.string.button_copy_password)) }
+                            OutlinedButton(onClick = { copy(context, password, sensitive = true) }) { ButtonContent(R.drawable.ic_content_copy, stringResource(R.string.button_copy_password)) }
                         }
                         // Always offered; a network the system won't take (a password under 8 characters or not in ASCII, WEP, enterprise) says why
                         val network = remember(content) { suggestion(content) }
@@ -186,7 +186,7 @@ fun QrSheet(content: QrContent, locked: Boolean, onDismiss: () -> Unit, onNoApp:
                                     onNoApp()
                                 }
                             }
-                        }) { ButtonContent(R.drawable.ic_wifi_outlined, stringResource(R.string.button_connect)) }
+                        }) { ButtonContent(R.drawable.ic_wifi, stringResource(R.string.button_connect)) }
                     }
                 }
             }

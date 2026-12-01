@@ -198,7 +198,7 @@ private const val IDLE_MS = 120_000L
  * area – with the picture placed by [FinderGeometry] (4:3 fitted, 16:9 filling the width, the square as bands over 4:3) and `surface` around it: Photo
  * and Video's preview, zoom, focus and exposure, photos with the thumbnail.
  *
- * The capture screen keeps the outlined icons (`ic_*_outlined`, the whole `viewfinder` package) while the rest of the app has the filled ones (the owner, 1 Dec 2026; decisions-m3 item 8): lines stay light over the live picture.
+ * Icons drawn over the live picture keep the outlined style (`ic_*_outlined`): the top row, chips, the shutter, zoom and mode rows, Pro's tiles and the finder's marks; the sheets, menus and Review on their own surfaces have the filled ones as the rest of the app (the owner, 1 Dec 2026; decisions-m3 item 8): lines stay light over the picture.
  */
 @Composable
 fun ViewfinderScreen(
@@ -1501,11 +1501,12 @@ private fun topRowTop(status: Dp, start: Dp, end: Dp): Dp {
 /** The frame rates the camera holds for video, of 24, 30 and 60 (30 always: the ladder falls back to it). */
 fun videoRates(fixed: Set<Int>): List<Int> = listOf(24, 30, 60).filter { it == 30 || it in fixed }
 
+/** The motion photo's icon: outlined over the picture, [filled] on the quick-settings sheet. */
 @DrawableRes
-fun motionIcon(mode: MotionPhoto) = when (mode) {
-    MotionPhoto.OFF -> R.drawable.ic_motion_photos_off_outlined
-    MotionPhoto.AUTO -> R.drawable.ic_motion_photos_auto_outlined
-    MotionPhoto.ON -> R.drawable.ic_motion_photos_on_outlined
+fun motionIcon(mode: MotionPhoto, filled: Boolean = false) = when (mode) {
+    MotionPhoto.OFF -> if (filled) R.drawable.ic_motion_photos_off else R.drawable.ic_motion_photos_off_outlined
+    MotionPhoto.AUTO -> if (filled) R.drawable.ic_motion_photos_auto else R.drawable.ic_motion_photos_auto_outlined
+    MotionPhoto.ON -> if (filled) R.drawable.ic_motion_photos_on else R.drawable.ic_motion_photos_on_outlined
 }
 
 fun motionName(mode: MotionPhoto) = when (mode) {

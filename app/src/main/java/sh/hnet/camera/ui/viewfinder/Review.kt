@@ -77,12 +77,12 @@ fun ReviewScreen(review: Review, onRetake: () -> Unit, onUse: () -> Unit, snackb
             horizontalArrangement = Arrangement.spacedBy(16.dp),
         ) {
             FilledTonalButton(onClick = onRetake, modifier = Modifier.weight(1f).height(ButtonDefaults.MediumContainerHeight)) {
-                Icon(painterResource(R.drawable.ic_replay_outlined), contentDescription = null, modifier = Modifier.size(ButtonDefaults.IconSize))
+                Icon(painterResource(R.drawable.ic_replay), contentDescription = null, modifier = Modifier.size(ButtonDefaults.IconSize))
                 Spacer(Modifier.width(ButtonDefaults.IconSpacing))
                 Text(stringResource(R.string.button_retake), maxLines = 1)
             }
             Button(onClick = onUse, modifier = Modifier.weight(1f).height(ButtonDefaults.MediumContainerHeight)) {
-                Icon(painterResource(R.drawable.ic_check_outlined), contentDescription = null, modifier = Modifier.size(ButtonDefaults.IconSize))
+                Icon(painterResource(R.drawable.ic_check), contentDescription = null, modifier = Modifier.size(ButtonDefaults.IconSize))
                 Spacer(Modifier.width(ButtonDefaults.IconSpacing))
                 Text(stringResource(if (review is Review.Video) R.string.button_use_video else R.string.button_use_photo), maxLines = 1)
             }
@@ -145,7 +145,7 @@ private fun ReviewVideo(review: Review.Video) {
                     .semantics { contentDescription = label },
                 contentAlignment = Alignment.Center,
             ) {
-                Icon(painterResource(R.drawable.ic_play_arrow_outlined), contentDescription = null, modifier = Modifier.size(36.dp))
+                Icon(painterResource(R.drawable.ic_play_arrow), contentDescription = null, modifier = Modifier.size(36.dp))
             }
         } else {
             // A tap on the playing video pauses it

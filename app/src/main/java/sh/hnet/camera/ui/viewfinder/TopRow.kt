@@ -228,7 +228,7 @@ fun MenuButton(groups: List<List<MenuChoice>>, button: @Composable (open: () -> 
                             text = { Text(choice.text, maxLines = 1) },
                             supportingText = choice.supporting?.let { { Text(it) } },
                             shapes = MenuDefaults.itemShape(index, choices.size),
-                            trailingContent = { if (choice.selected) Icon(painterResource(R.drawable.ic_check_outlined), contentDescription = null, modifier = Modifier.size(20.dp)) },
+                            trailingContent = { if (choice.selected) Icon(painterResource(R.drawable.ic_check), contentDescription = null, modifier = Modifier.size(20.dp)) },
                         )
                     }
                 }
@@ -237,11 +237,12 @@ fun MenuButton(groups: List<List<MenuChoice>>, button: @Composable (open: () -> 
     }
 }
 
+/** The flash's icon: outlined over the picture, [filled] on the quick-settings sheet (the owner, 1 Dec 2026; decisions-m3 item 8). */
 @DrawableRes
-fun flashIcon(flash: Flash) = when (flash) {
-    Flash.OFF -> R.drawable.ic_flash_off_outlined
-    Flash.AUTO -> R.drawable.ic_flash_auto_outlined
-    Flash.ON -> R.drawable.ic_flash_on_outlined
+fun flashIcon(flash: Flash, filled: Boolean = false) = when (flash) {
+    Flash.OFF -> if (filled) R.drawable.ic_flash_off else R.drawable.ic_flash_off_outlined
+    Flash.AUTO -> if (filled) R.drawable.ic_flash_auto else R.drawable.ic_flash_auto_outlined
+    Flash.ON -> if (filled) R.drawable.ic_flash_on else R.drawable.ic_flash_on_outlined
 }
 
 @DrawableRes
@@ -251,11 +252,12 @@ fun timerIcon(seconds: Int) = when (seconds) {
     else -> R.drawable.ic_timer_off_outlined
 }
 
+/** The grid's icon: outlined over the picture, [filled] on the quick-settings sheet. */
 @DrawableRes
-fun gridIcon(grid: Grid) = when (grid) {
-    Grid.OFF -> R.drawable.ic_grid_off_outlined
-    Grid.THIRDS -> R.drawable.ic_grid_3x3_outlined
-    Grid.QUARTERS -> R.drawable.ic_grid_4x4_outlined
+fun gridIcon(grid: Grid, filled: Boolean = false) = when (grid) {
+    Grid.OFF -> if (filled) R.drawable.ic_grid_off else R.drawable.ic_grid_off_outlined
+    Grid.THIRDS -> if (filled) R.drawable.ic_grid_3x3 else R.drawable.ic_grid_3x3_outlined
+    Grid.QUARTERS -> if (filled) R.drawable.ic_grid_4x4 else R.drawable.ic_grid_4x4_outlined
 }
 
 fun aspectText(aspect: Aspect) = when (aspect) {
@@ -388,14 +390,14 @@ fun QuickSettings(state: PanelState, actions: PanelActions) {
             state.histogram?.let { on -> row { PanelSwitchRow(it, stringResource(R.string.label_panel_histogram), on, actions.onHistogram) } }
             row { shapes ->
                 PanelRow(shapes, stringResource(R.string.label_panel_grid)) {
-                    Toggles(Grid.entries, state.grid, { stringResource(gridName(it)) }, actions.onGrid) { Icon(painterResource(gridIcon(it)), contentDescription = null, modifier = Modifier.size(20.dp)) }
+                    Toggles(Grid.entries, state.grid, { stringResource(gridName(it)) }, actions.onGrid) { Icon(painterResource(gridIcon(it, filled = true)), contentDescription = null, modifier = Modifier.size(20.dp)) }
                 }
             }
             if (!state.video) {
                 if (state.ultraHdrAvailable) row { PanelSwitchRow(it, stringResource(R.string.label_panel_ultra_hdr), state.ultraHdr) { actions.onUltraHdr() } }
                 if (state.motionAvailable) row { shapes ->
                     PanelRow(shapes, stringResource(R.string.label_panel_motion_photo)) {
-                        Toggles(MotionPhoto.entries, state.motionPhoto, { stringResource(motionName(it)) }, actions.onMotionPhoto) { Icon(painterResource(motionIcon(it)), contentDescription = null, modifier = Modifier.size(20.dp)) }
+                        Toggles(MotionPhoto.entries, state.motionPhoto, { stringResource(motionName(it)) }, actions.onMotionPhoto) { Icon(painterResource(motionIcon(it, filled = true)), contentDescription = null, modifier = Modifier.size(20.dp)) }
                     }
                 }
                 row { shapes ->
@@ -422,7 +424,7 @@ fun QuickSettings(state: PanelState, actions: PanelActions) {
                 }
                 if (state.flashAvailable) row { shapes ->
                     PanelRow(shapes, stringResource(R.string.label_panel_flash)) {
-                        Toggles(state.flashChoices, state.flash, { stringResource(flashName(it)) }, actions.onFlash) { Icon(painterResource(flashIcon(it)), contentDescription = null, modifier = Modifier.size(20.dp)) }
+                        Toggles(state.flashChoices, state.flash, { stringResource(flashName(it)) }, actions.onFlash) { Icon(painterResource(flashIcon(it, filled = true)), contentDescription = null, modifier = Modifier.size(20.dp)) }
                     }
                 }
             } else {
@@ -445,7 +447,7 @@ fun QuickSettings(state: PanelState, actions: PanelActions) {
         actions.onSettings?.let { onSettings ->
             // 56 dp as the family's other full-width buttons (the owner, 27 Nov 2026)
             FilledTonalButton(onClick = onSettings, modifier = Modifier.fillMaxWidth().height(56.dp)) {
-                Icon(painterResource(R.drawable.ic_settings_outlined), contentDescription = null, modifier = Modifier.size(ButtonDefaults.IconSize))
+                Icon(painterResource(R.drawable.ic_settings), contentDescription = null, modifier = Modifier.size(ButtonDefaults.IconSize))
                 Spacer(Modifier.width(ButtonDefaults.IconSpacing))
                 Text(stringResource(R.string.button_panel_settings))
             }
