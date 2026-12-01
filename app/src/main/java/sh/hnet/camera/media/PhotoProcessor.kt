@@ -134,7 +134,10 @@ class PhotoProcessor(private val context: Context) {
                 val photo = taken.guide?.let { pending -> async(Dispatchers.Default) { pending.await()?.let { guideOf(it, taken.zoom) } } }
                 var photoCame = false
                 val guide = photo?.let { { runBlocking { withTimeoutOrNull(GUIDE_DECODE_MS) { it.await() } }.also { image -> photoCame = image != null } } }
+                // When the GPU took the series up: the wait behind earlier photos of the queue, not counted in any step
+                var gpuStarted = 0L
                 val developed = gpu.develop(into, Look(), { step, _ ->
+                    if (gpuStarted == 0L) gpuStarted = System.currentTimeMillis()
                     val name = step.substringBefore(':')
                     if (done.add(name)) progress((STEPS[name] ?: return@develop) * DEVELOPING)
                 }, guide)
@@ -149,11 +152,11 @@ class PhotoProcessor(private val context: Context) {
                 val encodeStart = System.nanoTime()
                 val (bytes, size) = encode(developed, taken, orientation, mirror)
                 val encodeMs = (System.nanoTime() - encodeStart) / 1e6
-                // D49 (tests only, removed with D35's note): where the time went – from the shot to the development's start (the series and the
-                // queue), each step of the development, the encoding, and from the shot to the encoded photo
+                // D49 (tests only, removed with D35's note): where the time went – from the shot to the development's start (the series), the wait for
+                // the GPU behind earlier photos, each step of the development, the encoding, and from the shot to the encoded photo
                 val steps = developed.timesMs.entries.filter { it.value >= 50 }.joinToString(" ") { "${it.key.removeSuffix("Ms")} ${seconds(it.value)}" }
                 note = "own ${into.frames}/${into.capacity}" + (if (developed.fallback) ", reference only" else "") + ", $colors, ${seconds(developed.timesMs.values.sum())} s" +
-                    " (wait ${seconds((started - takenAt).toDouble())}; $steps; encode ${seconds(encodeMs)}; total ${seconds((System.currentTimeMillis() - takenAt).toDouble())})"
+                    " (wait ${seconds((started - takenAt).toDouble())}; queue ${seconds(((gpuStarted.takeIf { it > 0 } ?: started) - started).toDouble())}; $steps; encode ${seconds(encodeMs)}; total ${seconds((System.currentTimeMillis() - takenAt).toDouble())})"
                 // D48: the pair for learning the camera's look offline; never at the photo's cost
                 developed.pair?.let { pair ->
                     val name = "PAIR_" + DateTimeFormatter.ofPattern("yyyyMMdd_HHmmssSSS", Locale.ROOT).format(Instant.ofEpochMilli(takenAt).atZone(ZoneId.systemDefault()))
