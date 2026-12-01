@@ -123,7 +123,8 @@ fun CameraApp(launch: Launch) {
     Scaffold(
         contentWindowInsets = WindowInsets(0),
         snackbarHost = {
-            SnackbarHost(snackbars) { data ->
+            // Above the system's navigation area, as the family's hosts (decisions-snackbars): with none it lay over the gesture line on the settings pages and over the viewfinder (the owner, 1 Dec 2026)
+            SnackbarHost(snackbars, Modifier.navigationBarsPadding()) { data ->
                 Snackbar(data, shape = MaterialTheme.shapes.extraLarge, modifier = Modifier.padding(horizontal = 12.dp))
             }
         },
