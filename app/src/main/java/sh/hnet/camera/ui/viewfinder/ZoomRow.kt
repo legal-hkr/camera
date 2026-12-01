@@ -224,7 +224,7 @@ fun ZoomRow(
             exit = fadeOut(MaterialTheme.motionScheme.fastEffectsSpec()),
             modifier = Modifier.align(Alignment.CenterEnd).padding(end = 8.dp),
         ) {
-            GlassIconButton(R.drawable.ic_tune, stringResource(R.string.tooltip_quick_settings), selected = quickSettingsOpen, size = 44, iconSize = 22, turn = turn, onClick = onQuickSettings)
+            GlassIconButton(R.drawable.ic_tune_outlined, stringResource(R.string.tooltip_quick_settings), selected = quickSettingsOpen, size = 44, iconSize = 22, turn = turn, onClick = onQuickSettings)
         }
     }
 }

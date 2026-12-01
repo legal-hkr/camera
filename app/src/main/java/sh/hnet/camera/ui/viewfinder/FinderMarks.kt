@@ -124,13 +124,13 @@ fun FinderMarks(focus: Point?, focusing: Boolean, locked: Boolean, exposure: Str
                     Modifier.offset { IntOffset(x + (34 + 8).dp.roundToPx(), y - 14.dp.roundToPx()) },
                     glass = true,
                 ) {
-                    Icon(painterResource(R.drawable.ic_light_mode), contentDescription = null, modifier = Modifier.size(16.dp))
+                    Icon(painterResource(R.drawable.ic_light_mode_outlined), contentDescription = null, modifier = Modifier.size(16.dp))
                     Text(value, style = MaterialTheme.typography.labelMedium)
                 }
             }
             if (locked) {
                 MarkChip(Modifier.offset { IntOffset(x - 14.dp.roundToPx(), y + (34 + 10).dp.roundToPx()) }, glass = false) {
-                    Icon(painterResource(R.drawable.ic_lock), contentDescription = null, modifier = Modifier.size(16.dp))
+                    Icon(painterResource(R.drawable.ic_lock_outlined), contentDescription = null, modifier = Modifier.size(16.dp))
                 }
             }
         }

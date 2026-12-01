@@ -228,7 +228,7 @@ fun MenuButton(groups: List<List<MenuChoice>>, button: @Composable (open: () -> 
                             text = { Text(choice.text, maxLines = 1) },
                             supportingText = choice.supporting?.let { { Text(it) } },
                             shapes = MenuDefaults.itemShape(index, choices.size),
-                            trailingContent = { if (choice.selected) Icon(painterResource(R.drawable.ic_check), contentDescription = null, modifier = Modifier.size(20.dp)) },
+                            trailingContent = { if (choice.selected) Icon(painterResource(R.drawable.ic_check_outlined), contentDescription = null, modifier = Modifier.size(20.dp)) },
                         )
                     }
                 }
@@ -239,23 +239,23 @@ fun MenuButton(groups: List<List<MenuChoice>>, button: @Composable (open: () -> 
 
 @DrawableRes
 fun flashIcon(flash: Flash) = when (flash) {
-    Flash.OFF -> R.drawable.ic_flash_off
-    Flash.AUTO -> R.drawable.ic_flash_auto
-    Flash.ON -> R.drawable.ic_flash_on
+    Flash.OFF -> R.drawable.ic_flash_off_outlined
+    Flash.AUTO -> R.drawable.ic_flash_auto_outlined
+    Flash.ON -> R.drawable.ic_flash_on_outlined
 }
 
 @DrawableRes
 fun timerIcon(seconds: Int) = when (seconds) {
-    3 -> R.drawable.ic_timer_3_alt_1
-    10 -> R.drawable.ic_timer_10_alt_1
-    else -> R.drawable.ic_timer_off
+    3 -> R.drawable.ic_timer_3_alt_1_outlined
+    10 -> R.drawable.ic_timer_10_alt_1_outlined
+    else -> R.drawable.ic_timer_off_outlined
 }
 
 @DrawableRes
 fun gridIcon(grid: Grid) = when (grid) {
-    Grid.OFF -> R.drawable.ic_grid_off
-    Grid.THIRDS -> R.drawable.ic_grid_3x3
-    Grid.QUARTERS -> R.drawable.ic_grid_4x4
+    Grid.OFF -> R.drawable.ic_grid_off_outlined
+    Grid.THIRDS -> R.drawable.ic_grid_3x3_outlined
+    Grid.QUARTERS -> R.drawable.ic_grid_4x4_outlined
 }
 
 fun aspectText(aspect: Aspect) = when (aspect) {
@@ -445,7 +445,7 @@ fun QuickSettings(state: PanelState, actions: PanelActions) {
         actions.onSettings?.let { onSettings ->
             // 56 dp as the family's other full-width buttons (the owner, 27 Nov 2026)
             FilledTonalButton(onClick = onSettings, modifier = Modifier.fillMaxWidth().height(56.dp)) {
-                Icon(painterResource(R.drawable.ic_settings), contentDescription = null, modifier = Modifier.size(ButtonDefaults.IconSize))
+                Icon(painterResource(R.drawable.ic_settings_outlined), contentDescription = null, modifier = Modifier.size(ButtonDefaults.IconSize))
                 Spacer(Modifier.width(ButtonDefaults.IconSpacing))
                 Text(stringResource(R.string.button_panel_settings))
             }

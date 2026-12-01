@@ -197,6 +197,8 @@ private const val IDLE_MS = 120_000L
  * The viewfinder (SPEC §4): built from the bottom up – the mode row above the navigation bar, the shutter row, the zoom row lying over the bottom of the preview
  * area – with the picture placed by [FinderGeometry] (4:3 fitted, 16:9 filling the width, the square as bands over 4:3) and `surface` around it: Photo
  * and Video's preview, zoom, focus and exposure, photos with the thumbnail.
+ *
+ * The capture screen keeps the outlined icons (`ic_*_outlined`, the whole `viewfinder` package) while the rest of the app has the filled ones (the owner, 1 Dec 2026; decisions-m3 item 8): lines stay light over the live picture.
  */
 @Composable
 fun ViewfinderScreen(
@@ -708,7 +710,7 @@ private fun Viewfinder(viewModel: ViewfinderViewModel, entry: Entry, onOpenSetti
             val settings = ui.settings
             Row(Modifier.align(Alignment.TopStart).padding(start = 12.dp, top = topRowTop(status, start = 12.dp, end = 140.dp)), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                 if (video && camera.flash) {
-                    TopButton(if (ui.torch) R.drawable.ic_flashlight_on else R.drawable.ic_flashlight_off, stringResource(R.string.tooltip_flashlight), null, on = ui.torch, turn = turn, enabled = !ledBlocked, onDisabled = { explain(ledReason) }) { viewModel.toggleTorch() }
+                    TopButton(if (ui.torch) R.drawable.ic_flashlight_on_outlined else R.drawable.ic_flashlight_off_outlined, stringResource(R.string.tooltip_flashlight), null, on = ui.torch, turn = turn, enabled = !ledBlocked, onDisabled = { explain(ledReason) }) { viewModel.toggleTorch() }
                 }
                 // Night's extension takes no flash
                 // The front camera's screen flash needs the camera's own exposure: not with Pro's set by hand
@@ -722,7 +724,7 @@ private fun Viewfinder(viewModel: ViewfinderViewModel, entry: Entry, onOpenSetti
                         val willFire = ui.flash == Flash.AUTO && if (camera.front) engine.dark else engine.flashNeeded
                         // Heat or a low battery: the flash shows off and says why (SPEC §14.1)
                         if (ledBlocked) {
-                            TopButton(R.drawable.ic_flash_off, stringResource(R.string.tooltip_flash), stringResource(flashState(Flash.OFF)), on = false, turn = turn, enabled = false, onDisabled = { explain(ledReason) }) {}
+                            TopButton(R.drawable.ic_flash_off_outlined, stringResource(R.string.tooltip_flash), stringResource(flashState(Flash.OFF)), on = false, turn = turn, enabled = false, onDisabled = { explain(ledReason) }) {}
                         } else {
                             TopButton(flashIcon(shownFlash), stringResource(R.string.tooltip_flash), stringResource(flashState(shownFlash)), on = shownFlash == Flash.ON, turn = turn, accent = willFire && !proManual, onClick = open)
                         }
@@ -734,7 +736,7 @@ private fun Viewfinder(viewModel: ViewfinderViewModel, entry: Entry, onOpenSetti
                     }
                     val searching = locationOn && (fix == null || viewModel.location.current() == null)
                     TopButton(
-                        if (!locationOn) R.drawable.ic_location_off else if (searching) R.drawable.ic_location_searching else R.drawable.ic_location_on,
+                        if (!locationOn) R.drawable.ic_location_off_outlined else if (searching) R.drawable.ic_location_searching_outlined else R.drawable.ic_location_on_outlined,
                         stringResource(R.string.tooltip_location),
                         stringResource(if (!locationOn) R.string.desc_state_location_off else if (searching) R.string.desc_state_location_searching else R.string.desc_state_location_on),
                         on = locationOn,
@@ -760,7 +762,7 @@ private fun Viewfinder(viewModel: ViewfinderViewModel, entry: Entry, onOpenSetti
                         // 50 MP is HDR off whatever the setting
                         val on = (if (video) settings.hdrVideo else settings.ultraHdr) && possible && !fifty
                         TopButton(
-                            if (on) R.drawable.ic_hdr_on else R.drawable.ic_hdr_off,
+                            if (on) R.drawable.ic_hdr_on_outlined else R.drawable.ic_hdr_off_outlined,
                             stringResource(R.string.tooltip_hdr),
                             stringResource(if (on) R.string.desc_state_hdr_on else R.string.desc_state_hdr_off),
                             // Amber while on: it is switched on (owner, 25 Nov 2026), its usual state though it is
@@ -778,7 +780,7 @@ private fun Viewfinder(viewModel: ViewfinderViewModel, entry: Entry, onOpenSetti
                         MenuButton(listOf(modes.map { m -> MenuChoice(stringResource(rawMenuName(m)), m == settings.rawMode) { viewModel.setRawMode(m) } })) { open ->
                             val on = settings.rawMode == RawMode.RAW || fifty
                             TopButton(
-                                if (on) R.drawable.ic_raw_on else R.drawable.ic_raw_off,
+                                if (on) R.drawable.ic_raw_on_outlined else R.drawable.ic_raw_off_outlined,
                                 stringResource(R.string.tooltip_raw),
                                 stringResource(if (fifty) R.string.menu_raw_50mp else if (on) R.string.desc_state_raw_on else R.string.desc_state_raw_off),
                                 on = on,
@@ -828,17 +830,17 @@ private fun Viewfinder(viewModel: ViewfinderViewModel, entry: Entry, onOpenSetti
             Modifier.align(Alignment.TopStart).padding(start = 12.dp, top = status + maxOf(52.dp, pictureTop) + 8.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            if (entry.locked) IndicatorChip(R.drawable.ic_lock, null, description = stringResource(R.string.content_description_locked)) {}
-            capture?.caller?.let { IndicatorChip(R.drawable.ic_apps, stringResource(R.string.label_for_app, it)) {} }
-            if (ui.motionWaiting > 0) IndicatorChip(R.drawable.ic_motion_photos_on, stringResource(R.string.label_motion), solid = true) {}
+            if (entry.locked) IndicatorChip(R.drawable.ic_lock_outlined, null, description = stringResource(R.string.content_description_locked)) {}
+            capture?.caller?.let { IndicatorChip(R.drawable.ic_apps_outlined, stringResource(R.string.label_for_app, it)) {} }
+            if (ui.motionWaiting > 0) IndicatorChip(R.drawable.ic_motion_photos_on_outlined, stringResource(R.string.label_motion), solid = true) {}
             // The phone's states (SPEC §14.1): heat, a low battery, little room left
-            if (phone.hot) IndicatorChip(R.drawable.ic_device_thermostat, stringResource(R.string.label_phone_hot)) { explain(ledReason) }
-            if (phone.lowBattery) IndicatorChip(R.drawable.ic_battery_alert, stringResource(R.string.label_battery_level, phone.battery ?: 0)) { explain(flashBattery) }
+            if (phone.hot) IndicatorChip(R.drawable.ic_device_thermostat_outlined, stringResource(R.string.label_phone_hot)) { explain(ledReason) }
+            if (phone.lowBattery) IndicatorChip(R.drawable.ic_battery_alert_outlined, stringResource(R.string.label_battery_level, phone.battery ?: 0)) { explain(flashBattery) }
             roomLeft(phone, ui.mode == Mode.VIDEO, engine.video?.bitrate, ui.mode == Mode.PHOTO && ui.settings.motionPhoto != MotionPhoto.OFF, engine.raw, engine.raw50)?.let { left ->
-                IndicatorChip(R.drawable.ic_storage, if (left.minutes) stringResource(R.string.label_minutes_left, left.count) else pluralStringResource(R.plurals.label_photos_left, left.count, left.count)) {}
+                IndicatorChip(R.drawable.ic_storage_outlined, if (left.minutes) stringResource(R.string.label_minutes_left, left.count) else pluralStringResource(R.plurals.label_photos_left, left.count, left.count)) {}
             }
             if (noSound) {
-                IndicatorChip(R.drawable.ic_mic_off, stringResource(R.string.label_no_sound)) {
+                IndicatorChip(R.drawable.ic_mic_off_outlined, stringResource(R.string.label_no_sound)) {
                     if (!micGranted) {
                         unlockThen(activity, entry.locked) {
                             if (micRefused) FirstRun.openAppSettings(context) else micLauncher.launch(Manifest.permission.RECORD_AUDIO)
@@ -862,17 +864,17 @@ private fun Viewfinder(viewModel: ViewfinderViewModel, entry: Entry, onOpenSetti
         Box(Modifier.align(Alignment.BottomCenter).padding(bottom = zoomBottom + 44.dp + 36.dp).height(32.dp)) {
             when {
                 // A photo the phone must be held for is first: what it says matters most then
-                ui.holdingStill -> SuggestionChip(R.drawable.ic_back_hand, stringResource(R.string.label_hold_still), onDismiss = null)
+                ui.holdingStill -> SuggestionChip(R.drawable.ic_back_hand_outlined, stringResource(R.string.label_hold_still), onDismiss = null)
                 zoomRulerOpen -> SolidChip(stringResource(R.string.value_zoom, numbers.zoom(ui.zoom)), primary = true)
                 // Macro (SPEC §4.5, above the lock): the camera took the ultrawide by itself; it can't be told not to, so the chip only says so (D8)
-                engine.macro && !rulerOpen -> SuggestionChip(R.drawable.ic_macro_auto, stringResource(R.string.label_macro), onDismiss = null)
-                ui.locked && !rulerOpen -> SuggestionChip(R.drawable.ic_lock, stringResource(R.string.label_ae_af_locked), onDismiss = { viewModel.unlock() })
+                engine.macro && !rulerOpen -> SuggestionChip(R.drawable.ic_macro_auto_outlined, stringResource(R.string.label_macro), onDismiss = null)
+                ui.locked && !rulerOpen -> SuggestionChip(R.drawable.ic_lock_outlined, stringResource(R.string.label_ae_af_locked), onDismiss = { viewModel.unlock() })
                 // A QR code: its domain, network or first words; a tap opens what it holds (SPEC §7.10)
                 qr != null && !rulerOpen -> SuggestionChip(qrIcon(qr.content), qrChipText(qr.content), onDismiss = null, onClick = { qrSheet = qr.content })
                 // From the QR code shortcut, until a code is found (SPEC §15.5)
-                ui.pointAtCode && ui.mode == Mode.PHOTO && !rulerOpen -> SuggestionChip(R.drawable.ic_qr_code_scanner, stringResource(R.string.label_point_at_code), onDismiss = { viewModel.clearPointAtCode() })
+                ui.pointAtCode && ui.mode == Mode.PHOTO && !rulerOpen -> SuggestionChip(R.drawable.ic_qr_code_scanner_outlined, stringResource(R.string.label_point_at_code), onDismiss = { viewModel.clearPointAtCode() })
                 // Dark for a while in Photo: Night offered, never switched to by itself (SPEC §9.1)
-                ui.nightSuggested && ui.mode == Mode.PHOTO && camera?.night != null && !rulerOpen -> SuggestionChip(R.drawable.ic_bedtime, stringResource(R.string.label_suggest_night), onDismiss = { viewModel.closeNightSuggestion() }, onClick = { viewModel.selectMode(Mode.NIGHT) })
+                ui.nightSuggested && ui.mode == Mode.PHOTO && camera?.night != null && !rulerOpen -> SuggestionChip(R.drawable.ic_bedtime_outlined, stringResource(R.string.label_suggest_night), onDismiss = { viewModel.closeNightSuggestion() }, onClick = { viewModel.selectMode(Mode.NIGHT) })
             }
         }
         // Pro's histogram at the picture's top-end, level with the indicators at its top-start (SPEC §11)
@@ -936,17 +938,17 @@ private fun Viewfinder(viewModel: ViewfinderViewModel, entry: Entry, onOpenSetti
             if (recording != null) {
                 // While recording: pause or resume in the thumbnail's place, a photo in the camera switch's
                 val paused = recording.pausedAt != null
-                RowButton(if (paused) R.drawable.ic_play_arrow else R.drawable.ic_pause, stringResource(if (paused) R.string.tooltip_resume else R.string.tooltip_pause), turn, Modifier.align(Alignment.CenterStart).padding(start = 34.dp)) {
+                RowButton(if (paused) R.drawable.ic_play_arrow_outlined else R.drawable.ic_pause_outlined, stringResource(if (paused) R.string.tooltip_resume else R.string.tooltip_pause), turn, Modifier.align(Alignment.CenterStart).padding(start = 34.dp)) {
                     if (paused) viewModel.resumeRecording() else viewModel.pauseRecording()
                 }
                 // Not for another app: such a photo would land in the gallery
                 if (engine.video != null && engine.range != null && capture == null) {
-                    RowButton(R.drawable.ic_photo_camera, stringResource(R.string.tooltip_photo_while_recording), turn, Modifier.align(Alignment.CenterEnd).padding(end = 34.dp)) { viewModel.shoot() }
+                    RowButton(R.drawable.ic_photo_camera_outlined, stringResource(R.string.tooltip_photo_while_recording), turn, Modifier.align(Alignment.CenterEnd).padding(end = 34.dp)) { viewModel.shoot() }
                 }
             } else {
                 // For another app Cancel takes the thumbnail's place (SPEC §15.3); over the lock screen the thumbnail shows this session's shots
                 if (capture != null) {
-                    RowButton(R.drawable.ic_close, stringResource(R.string.button_cancel), turn, Modifier.align(Alignment.CenterStart).padding(start = 34.dp)) { onCancel?.invoke() }
+                    RowButton(R.drawable.ic_close_outlined, stringResource(R.string.button_cancel), turn, Modifier.align(Alignment.CenterStart).padding(start = 34.dp)) { onCancel?.invoke() }
                 } else {
                     Thumbnail(last, ui.pendingThumbnail, turn, { ui.processing + seriesQueued + burstsSaving.value }, ui.processProgress, Modifier.align(Alignment.CenterStart).padding(start = 34.dp)) { shot ->
                         if (entry.locked) reviewSecure(context, activity, viewModel.sessionShots(), shot) else openInGallery(context, shot)
@@ -1193,7 +1195,7 @@ private fun Thumbnail(last: LastShot?, pending: Bitmap?, turn: Float, processing
             ) {
                 val bitmap = pending ?: last?.thumbnail
                 if (bitmap != null) Image(bitmap.asImageBitmap(), contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize().rotate(turn))
-                else Icon(painterResource(R.drawable.ic_photo_library), contentDescription = null, tint = IconButtonDefaults.iconButtonColors().disabledContentColor, modifier = Modifier.rotate(turn))
+                else Icon(painterResource(R.drawable.ic_photo_library_outlined), contentDescription = null, tint = IconButtonDefaults.iconButtonColors().disabledContentColor, modifier = Modifier.rotate(turn))
             }
         }
         // The cover of a burst: how many frames it has, at the bottom-end corner (LOGIKA §18)
@@ -1204,7 +1206,7 @@ private fun Thumbnail(last: LastShot?, pending: Bitmap?, turn: Float, processing
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(2.dp),
             ) {
-                Icon(painterResource(R.drawable.ic_burst_mode), contentDescription = null, tint = colors.onSecondaryContainer, modifier = Modifier.size(12.dp))
+                Icon(painterResource(R.drawable.ic_burst_mode_outlined), contentDescription = null, tint = colors.onSecondaryContainer, modifier = Modifier.size(12.dp))
                 Text("$frames", color = colors.onSecondaryContainer, style = MaterialTheme.typography.labelSmall)
             }
         }
@@ -1273,7 +1275,7 @@ private fun SwitchCameraButton(turn: Float, onClick: () -> Unit, modifier: Modif
                 colors = IconButtonDefaults.filledTonalIconButtonColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh),
                 modifier = Modifier.size(52.dp),
             ) {
-                Icon(painterResource(R.drawable.ic_cameraswitch), contentDescription = label, modifier = Modifier.size(24.dp).rotate(angle + turn))
+                Icon(painterResource(R.drawable.ic_cameraswitch_outlined), contentDescription = label, modifier = Modifier.size(24.dp).rotate(angle + turn))
             }
         }
     }
@@ -1290,7 +1292,7 @@ private fun SuggestionChip(icon: Int, text: String, onDismiss: (() -> Unit)?, on
             Text(text, style = MaterialTheme.typography.labelLarge, maxLines = 1)
             if (onDismiss != null) {
                 IconButton(onClick = onDismiss, modifier = Modifier.size(32.dp)) {
-                    Icon(painterResource(R.drawable.ic_close), contentDescription = stringResource(R.string.content_description_dismiss), modifier = Modifier.size(18.dp))
+                    Icon(painterResource(R.drawable.ic_close_outlined), contentDescription = stringResource(R.string.content_description_dismiss), modifier = Modifier.size(18.dp))
                 }
             }
         }
@@ -1501,9 +1503,9 @@ fun videoRates(fixed: Set<Int>): List<Int> = listOf(24, 30, 60).filter { it == 3
 
 @DrawableRes
 fun motionIcon(mode: MotionPhoto) = when (mode) {
-    MotionPhoto.OFF -> R.drawable.ic_motion_photos_off
-    MotionPhoto.AUTO -> R.drawable.ic_motion_photos_auto
-    MotionPhoto.ON -> R.drawable.ic_motion_photos_on
+    MotionPhoto.OFF -> R.drawable.ic_motion_photos_off_outlined
+    MotionPhoto.AUTO -> R.drawable.ic_motion_photos_auto_outlined
+    MotionPhoto.ON -> R.drawable.ic_motion_photos_on_outlined
 }
 
 fun motionName(mode: MotionPhoto) = when (mode) {

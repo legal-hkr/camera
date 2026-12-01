@@ -85,7 +85,7 @@ fun ProTiles(tiles: List<ProTile>, onReset: () -> Unit, turn: Float, modifier: M
                 .semantics { contentDescription = label },
             contentAlignment = Alignment.Center,
         ) {
-            Shadowed(Modifier.rotate(turn)) { shadow -> Icon(painterResource(R.drawable.ic_restart_alt), contentDescription = null, tint = shadow ?: overlay.content, modifier = Modifier.size(22.dp)) }
+            Shadowed(Modifier.rotate(turn)) { shadow -> Icon(painterResource(R.drawable.ic_restart_alt_outlined), contentDescription = null, tint = shadow ?: overlay.content, modifier = Modifier.size(22.dp)) }
         }
     }
 }
@@ -219,7 +219,7 @@ fun PeakingSwitch(on: Boolean, onChange: (Boolean) -> Unit) {
         contentAlignment = Alignment.Center,
     ) {
         Icon(
-            painterResource(if (on) R.drawable.ic_center_focus_strong else R.drawable.ic_center_focus_weak),
+            painterResource(if (on) R.drawable.ic_center_focus_strong_outlined else R.drawable.ic_center_focus_weak_outlined),
             contentDescription = null,
             tint = if (on) overlay.accent else MaterialTheme.colorScheme.onSurface,
             modifier = Modifier.size(20.dp),

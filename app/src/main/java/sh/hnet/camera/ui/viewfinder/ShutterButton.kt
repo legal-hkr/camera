@@ -162,8 +162,8 @@ fun ShutterButton(
             ShutterLook.PHOTO -> Box(Modifier.size(64.dp).border(3.dp, content, RoundedCornerShape(ringCorner)))
             ShutterLook.VIDEO -> Box(Modifier.size(26.dp).clip(CircleShape).background(content))
             ShutterLook.RECORDING -> Box(Modifier.size(24.dp).clip(RoundedCornerShape(4.dp)).background(content))
-            ShutterLook.TIMER -> Icon(painterResource(R.drawable.ic_close), contentDescription = null, tint = content, modifier = Modifier.size(28.dp).rotate(turn))
-            ShutterLook.NIGHT -> Icon(painterResource(R.drawable.ic_bedtime), contentDescription = null, tint = content, modifier = Modifier.size(28.dp).rotate(turn))
+            ShutterLook.TIMER -> Icon(painterResource(R.drawable.ic_close_outlined), contentDescription = null, tint = content, modifier = Modifier.size(28.dp).rotate(turn))
+            ShutterLook.NIGHT -> Icon(painterResource(R.drawable.ic_bedtime_outlined), contentDescription = null, tint = content, modifier = Modifier.size(28.dp).rotate(turn))
             ShutterLook.BURST -> Text("${count() ?: 0}", color = content, style = MaterialTheme.typography.titleLarge.copy(fontFeatureSettings = "tnum"), modifier = Modifier.rotate(turn))
             ShutterLook.LONG -> if (left?.over?.value != true) Text(
                 stringResource(R.string.value_seconds, left?.seconds?.value ?: 0),
