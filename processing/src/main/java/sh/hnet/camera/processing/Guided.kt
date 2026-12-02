@@ -125,6 +125,9 @@ internal object Guided {
     private const val FADE_ERODE = 5
     private const val FADE_SIGMA = 7.5
 
+    /** The small copies' factor: the registration, the tone curve and its flatness weights work on 1/8 of the picture. */
+    const val SMALL = 8
+
     /** The tone curve's quantile bins and the luminance's floor (log2 −16). */
     const val CURVE_BINS = 64
     const val FLOOR = 1f / 65536
@@ -136,9 +139,30 @@ internal object Guided {
     const val LEVELS = 5
     const val FIT_SHIFT = 1
 
-    /** The tone curve's base: a guided filter of the log luminance, this radius (pixels), edges over √[BASE_EPS] stops kept. */
-    const val BASE_RADIUS = 4
+    /**
+     * The tone curve's base (D53, 2 Dec 2026): the guided filter of the log luminance by its gray closing by a [THICK] square (odd, the square's side),
+     * this radius (pixels), edges over √[BASE_EPS] stops kept. Where the closing keeps an edge (a lamp, a TV's frame) the base keeps it; where it is flat
+     * – thin dark branches against the sky, the dark between a screen's letters, noise – the base is the window's mean, so a branch takes the sky's
+     * lift, not a shadow's. The closing itself as the base left noise between letters and a dark oval in a sky (the owner).
+     */
+    const val THICK = 15
+    const val BASE_RADIUS = 16
     const val BASE_EPS = 0.25f
+
+    /**
+     * The robust curve fit (D53): the flatness weight's width (stops), the second pass' limit (stops off the first curve), the least and the most slope
+     * kept between knots – next to a tone the photo covers (a sky inside its frame) the bins below can hold other things the phone made much darker (a
+     * pole), and a cliff there (slope 20) turned a sky's own gradient outside the photo's frame into a dark oval (the owner, 2 Dec 2026).
+     */
+    const val FLAT_STOPS = 0.3
+    const val RESIDUAL = 0.75f
+    const val MIN_SLOPE = 0.1
+    const val MAX_SLOPE = 4.0
+
+    /** The robust curve's knots: bins closer than this (stops) merged, and the smoothing's reach in our value (a Gaussian's width, stops). */
+    const val MERGE_STOPS = 0.05
+    const val SMOOTH_STOPS = 0.1
+    private val SMOOTH_TAPS = doubleArrayOf(1.0, 2.0, 3.0, 2.0, 1.0)
 
     /** The detail table's lightness (L*) and amplitude (L* units) bins: their edges for the fit, their centers for the lookup. */
     private val L_EDGES = floatArrayOf(0f, 20f, 35f, 50f, 65f, 80f, 101f)
@@ -291,27 +315,40 @@ internal object Guided {
     }
 
     /**
-     * The prototype's `curve.fit`: our linear small copy's luminance (RGB at the highlights' gain) in 64 quantile bins over the places inside the photo
-     * [sampled] on the same grid (log2), in each the median of ours and of the photo's linear luminance, lightly smoothed over neighboring bins and made
-     * non-decreasing. Null with too few places or bins.
+     * The prototype's `curve.fit_robust` (D53, 2 Dec 2026): our linear small copy's luminance (RGB at the highlights' gain) against the photo [sampled]
+     * on the same grid (log2), over the places inside the photo, each pair weighted by how flat our picture is there ([flat]: each small pixel's spread
+     * of log2 luminance at full size, a Gaussian of width [FLAT_STOPS]) – in texture (branches, foliage, text) the phone's local processing and the
+     * registration make the small copies disagree, and a global curve fitted there lifted thin dark branches to the sky's lightness. Fitted twice, the
+     * second time without the pairs over [RESIDUAL] stops off the first curve (things that moved between the photo and the series); with too few flat
+     * places every place counts alike, and a second pass left with too few pairs keeps the first. Null with too few places or bins.
      */
-    fun fitCurve(linear: FloatArray, sampled: Sampled): Curve? {
+    fun fitCurve(linear: FloatArray, sampled: Sampled, flat: FloatArray): Curve? {
+        require(flat.size == sampled.width * sampled.height) { "flatness ${flat.size} for ${sampled.width} × ${sampled.height}" }
         val photo = sampled.rgb
         // Inside the photo's frame (shrunk by 2 small pixels, as the prototype's 5 × 5 erosion)
         val inside = erode(sampled.inside, sampled.width, sampled.height, 2)
-        val valid = FloatArray(inside.size) { if (inside[it]) 1f else 0f }
-        val n = valid.size
+        val n = inside.size
         val lo = FloatArray(n)
         val lp = FloatArray(n)
+        val weight = DoubleArray(n)
         var count = 0
         for (i in 0 until n) {
-            if (valid[i] <= 0.5f) continue
+            if (!inside[i]) continue
             lo[count] = log2(max(luma(linear, i), FLOOR.toDouble())).toFloat()
             val p = LUMA[0] * linearFromSrgb(photo[i * 3]) + LUMA[1] * linearFromSrgb(photo[i * 3 + 1]) + LUMA[2] * linearFromSrgb(photo[i * 3 + 2])
             lp[count] = log2(max(p, FLOOR.toDouble())).toFloat()
+            val spread = flat[i] / FLAT_STOPS
+            weight[count] = exp(-0.5 * spread * spread)
             count++
         }
-        val (x, y) = quantileKnots(lo, lp, count) ?: return null
+        var flatPairs = 0
+        for (i in 0 until count) if (weight[i] > 0.05) flatPairs++
+        // Too few flat places (texture only: leaves close up, a noisy night): every place inside the photo's frame counts alike
+        if (flatPairs < CURVE_BINS * 20) weight.fill(1.0, 0, count)
+        val (x1, y1) = robustKnots(lo, lp, weight, count) ?: return null
+        val kept = DoubleArray(count) { if (abs(lp[it] - interpolate(lo[it], x1, y1)) < RESIDUAL) weight[it] else 0.0 }
+        // A second pass left with too few pairs keeps the first (the prototype would fail there: the photo's look would be lost for nothing)
+        val (x, y) = robustKnots(lo, lp, kept, count) ?: (x1 to y1)
         val m = x.size
         // Beyond the knots the end slopes go on: the darkest bins' slope below, the brightest's (not falling) above
         val low = (y[min(3, m - 1)] - y[0]) / max(x[min(3, m - 1)] - x[0], 1e-3f)
@@ -320,8 +357,150 @@ internal object Guided {
     }
 
     /**
+     * The prototype's `curve.robust_knots`: over the pairs whose [weight] is above 0.05, our values' 64 quantile bins, in each our median and the
+     * other's weighted median; bins closer than [MERGE_STOPS] merged, the values smoothed over close neighbors and made non-decreasing at [MIN_SLOPE] at least by pooling adjacent
+     * violators (weighted by the bins' weights) – a running maximum turned every dip of the medians into a flat run, and a flat run a range of tones
+     * into one (bands, as posterization) –, then held at [MAX_SLOPE] at most. Null with too few values or bins.
+     */
+    private fun robustKnots(ours: FloatArray, other: FloatArray, weight: DoubleArray, count: Int): Pair<FloatArray, FloatArray>? {
+        var chosenCount = 0
+        for (i in 0 until count) if (weight[i] > 0.05) chosenCount++
+        if (chosenCount < CURVE_BINS * 20) return null
+        val chosen = IntArray(chosenCount)
+        var at = 0
+        for (i in 0 until count) if (weight[i] > 0.05) chosen[at++] = i
+        val keys = LongArray(chosen.size) { k -> (sortableBits(ours[chosen[k]]).toLong() shl 32) or chosen[k].toLong() }.also { it.sort() }
+        val order = IntArray(keys.size) { (keys[it] and 0xffffffffL).toInt() }
+        val sortedO = FloatArray(order.size) { ours[order[it]] }
+        val edges = DoubleArray(CURVE_BINS + 1) { percentileSorted(sortedO, it * 100.0 / CURVE_BINS) }
+        val xs = ArrayList<Double>()
+        val ys = ArrayList<Double>()
+        val ns = ArrayList<Double>()
+        for (k in 0 until CURVE_BINS) {
+            // Both edges included, as the prototype's (lo >= e[k]) & (lo <= e[k + 1])
+            val from = lowerBound(sortedO, edges[k])
+            val to = upperBound(sortedO, edges[k + 1])
+            if (to - from < 20) continue
+            xs += median(sortedO, from, to)
+            // The other's weighted median: its values sorted, the first whose running weight reaches half the bin's (NumPy's searchsorted)
+            val byOther = LongArray(to - from) { j -> (sortableBits(other[order[from + j]]).toLong() shl 32) or order[from + j].toLong() }.also { it.sort() }
+            var binWeight = 0.0
+            for (key in byOther) binWeight += weight[(key and 0xffffffffL).toInt()]
+            var running = 0.0
+            var half = other[(byOther.last() and 0xffffffffL).toInt()].toDouble()
+            for (key in byOther) {
+                val i = (key and 0xffffffffL).toInt()
+                running += weight[i]
+                if (running >= binWeight / 2) {
+                    half = other[i].toDouble()
+                    break
+                }
+            }
+            ys += half
+            ns += binWeight
+        }
+        if (xs.size < 8) return null
+        // Bins closer than MERGE_STOPS in our value (a burnt-out lamp or sky: many blocks at one value) as one knot, their values averaged by weight –
+        // repeated knots let the smoothing pull a highlight's white down to its darker neighbors, and the slope limit then held it there (gray highlights)
+        val mx = ArrayList<Double>()
+        val my = ArrayList<Double>()
+        val mn = ArrayList<Double>()
+        for (k in xs.indices) {
+            val j = mx.size - 1
+            if (j >= 0 && xs[k] - mx[j] < MERGE_STOPS) {
+                val sum = mn[j] + ns[k]
+                mx[j] = (mx[j] * mn[j] + xs[k] * ns[k]) / sum
+                my[j] = (my[j] * mn[j] + ys[k] * ns[k]) / sum
+                mn[j] = sum
+            } else {
+                mx += xs[k]
+                my += ys[k]
+                mn += ns[k]
+            }
+        }
+        val m = mx.size
+        if (m < 4) return null
+        // Lightly smoothed over the two neighboring knots each side ([1, 2, 3, 2, 1]), each weighted down by its distance in our value (a Gaussian of
+        // SMOOTH_STOPS): thin bins of close values are evened out, a highlight's white isn't mixed with the darker tones a stop or two below
+        val smoothed = DoubleArray(m) { k ->
+            var sum = 0.0
+            var weights = 0.0
+            for (j in max(k - 2, 0)..min(k + 2, m - 1)) {
+                val d = (mx[j] - mx[k]) / SMOOTH_STOPS
+                val w = SMOOTH_TAPS[j - k + 2] * exp(-0.5 * d * d)
+                sum += w * my[j]
+                weights += w
+            }
+            sum / weights
+        }
+        // Non-decreasing at MIN_SLOPE at least: the pooling on the values less that slope's line, which is then added back
+        val pooled = pool(DoubleArray(m) { smoothed[it] - MIN_SLOPE * mx[it] }, DoubleArray(m) { mn[it] })
+        val y = DoubleArray(m) { pooled[it] + MIN_SLOPE * mx[it] }
+        // At MAX_SLOPE at most: the steps between knots clipped, the curve then moved as a whole back to the bins' weighted level
+        val clipped = DoubleArray(m)
+        clipped[0] = y[0]
+        for (i in 1 until m) {
+            val dx = mx[i] - mx[i - 1]
+            clipped[i] = clipped[i - 1] + (y[i] - y[i - 1]).coerceIn(MIN_SLOPE * dx, MAX_SLOPE * dx)
+        }
+        var moved = 0.0
+        var total = 0.0
+        for (i in 0 until m) {
+            moved += mn[i] * (y[i] - clipped[i])
+            total += mn[i]
+        }
+        val shift = moved / total
+        return FloatArray(m) { mx[it].toFloat() } to FloatArray(m) { (clipped[it] + shift).toFloat() }
+    }
+
+    /** Weighted isotonic (non-decreasing) regression by pooling adjacent violators, as the prototype's `curve.pav`. */
+    private fun pool(values: DoubleArray, weights: DoubleArray): DoubleArray {
+        val sums = DoubleArray(values.size)
+        val totals = DoubleArray(values.size)
+        val counts = IntArray(values.size)
+        var blocks = 0
+        for (i in values.indices) {
+            sums[blocks] = values[i] * weights[i]
+            totals[blocks] = weights[i]
+            counts[blocks] = 1
+            blocks++
+            while (blocks > 1 && sums[blocks - 2] / totals[blocks - 2] > sums[blocks - 1] / totals[blocks - 1]) {
+                sums[blocks - 2] += sums[blocks - 1]
+                totals[blocks - 2] += totals[blocks - 1]
+                counts[blocks - 2] += counts[blocks - 1]
+                blocks--
+            }
+        }
+        val out = DoubleArray(values.size)
+        var at = 0
+        for (b in 0 until blocks) repeat(counts[b]) { out[at++] = sums[b] / totals[b] }
+        return out
+    }
+
+    /** NumPy's interp: linear between the knots, held at the end ones beyond them. */
+    private fun interpolate(v: Float, x: FloatArray, y: FloatArray): Float {
+        // Below the first knot only: a value equal to repeated first knots (the luminance's floor in a dark scene) takes the last of them, as NumPy's
+        if (v < x[0]) return y[0]
+        if (v >= x[x.size - 1]) return y[y.size - 1]
+        var lo = 0
+        var hi = x.size - 1
+        while (hi - lo > 1) {
+            val mid = (lo + hi) ushr 1
+            if (x[mid] <= v) lo = mid else hi = mid
+        }
+        val span = x[hi] - x[lo]
+        return if (span > 0f) y[lo] + (y[hi] - y[lo]) * (v - x[lo]) / span else y[lo]
+    }
+
+    /** A float's bits as a signed integer that orders as the float does (negative floats' magnitude bits turned round). */
+    private fun sortableBits(v: Float): Int {
+        val bits = java.lang.Float.floatToIntBits(v)
+        return if (bits < 0) bits xor Int.MAX_VALUE else bits
+    }
+
+    /**
      * The knots of a curve from [ours] to [other] (the first [count] of each): [ours]' 64 quantile bins, in each the median of both, the other's lightly
-     * smoothed over neighboring bins and made non-decreasing (the prototype's `curve.fit` and `gain_fit`). Null with too few values or bins.
+     * smoothed over neighboring bins and made non-decreasing (the prototype's `gain_fit`; the tone curve has [robustKnots]). Null with too few values or bins.
      */
     private fun quantileKnots(ours: FloatArray, other: FloatArray, count: Int): Pair<FloatArray, FloatArray>? {
         if (count < CURVE_BINS * 20) return null

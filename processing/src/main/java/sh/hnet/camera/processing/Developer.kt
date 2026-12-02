@@ -573,7 +573,7 @@ private class Pass(
      */
     private fun placePhone(rgb: Texture, short: Double, photo: GuideImage): Phone? {
         mark("place: registration")
-        val small = downMean(rgb, 8, luminance = false)
+        val small = downMean(rgb, Guided.SMALL, luminance = false)
         val sw = small.width
         val sh = small.height
         val linear = small.use { gpu.read(it, 3) }.also { v -> for (i in v.indices) v[i] *= short.toFloat() }
@@ -582,7 +582,7 @@ private class Pass(
         stats["guideScore"] = placement.score
         mark("place: curve")
         val sampled = placement.sample(sw, sh)
-        val curve = Guided.fitCurve(linear, sampled) ?: return null
+        val curve = Guided.fitCurve(linear, sampled, flatness(rgb, short, sw, sh)) ?: return null
         stats["toneKnots"] = curve.x.size.toDouble()
         // D46: the gain map's curve from the photo's own map, where it has one
         val gain = placement.gain(sw, sh)?.let { Guided.fitGain(linear, it, look.gainMaxStops) }
@@ -598,45 +598,94 @@ private class Pass(
     }
 
     /**
+     * D53: each small pixel's spread of log2 luminance (at the highlights' gain) over its [Guided.SMALL]² block of [rgb] – how flat our picture is there, which
+     * weighs the tone curve's pairs ([Shaders.FLATNESS]; [sw] × [sh] the small copy's grid, as [downMean] makes it).
+     */
+    private fun flatness(rgb: Texture, short: Double, sw: Int, sh: Int): FloatArray =
+        gpu.texture(sw, sh, GLES30.GL_R32F).use { out ->
+            gpu.run(Shaders.FLATNESS, sw, sh, samplers = listOf(rgb), images = listOf(out)) {
+                float("gain", short.toFloat())
+                float("floorLevel", Guided.FLOOR)
+                int("factor", Guided.SMALL)
+                ints("outSize", sw, sh)
+            }
+            gpu.read(out, 1)
+        }
+
+    /**
+     * D53: the log luminance's gray closing by a [Guided.THICK] square (dark structures thinner than it take their surroundings' value) – a maximum,
+     * then a minimum, each along x and y ([Shaders.PHONE_THICK]). [logs] stays its caller's.
+     */
+    private fun thick(logs: Texture): Texture {
+        var at = logs
+        for ((takeMax, axis) in listOf(1 to 0, 1 to 1, 0 to 0, 0 to 1)) {
+            val next = gpu.texture(at.width, at.height, GLES30.GL_R32F)
+            gpu.run(Shaders.PHONE_THICK, at.width, at.height, samplers = listOf(at), images = listOf(next)) {
+                int("radius", Guided.THICK / 2)
+                int("axis", axis)
+                int("takeMax", takeMax)
+                ints("size", at.width, at.height)
+            }
+            if (at !== logs) at.close()
+            at = next
+        }
+        return at
+    }
+
+    /**
      * Our linear picture at the highlights' gain through the phone's tone curve ([Shaders.PHONE_CURVE]), as our own curve's value: the curve on the
-     * log luminance's edge-aware base (a guided filter, radius [Guided.BASE_RADIUS], one channel per texture), the finer detail kept.
+     * edge-aware base of the log luminance (D53: the guided filter of it by its [thick] closing, radius [Guided.BASE_RADIUS] – the closing's edges kept,
+     * its flat parts the window's mean; one channel per texture), the finer detail kept.
      */
     private fun phoneCurve(rgb: Texture, short: Double, curve: Guided.Curve): Texture {
         val w = rgb.width
         val h = rgb.height
-        val logs = gpu.texture(w, h, GLES30.GL_R32F)
-        val squares = gpu.texture(w, h, GLES30.GL_R32F)
-        gpu.run(Shaders.PHONE_LOG, w, h, samplers = listOf(rgb), images = listOf(logs, squares)) {
+        val r32 = GLES30.GL_R32F
+        val logs = gpu.texture(w, h, r32)
+        val products = gpu.texture(w, h, r32)
+        gpu.run(Shaders.PHONE_LOG, w, h, samplers = listOf(rgb), images = listOf(logs, products)) {
             float("gain", short.toFloat())
             float("floorLevel", Guided.FLOOR)
             ints("size", w, h)
         }
-        val means = logs.use { box(it, Guided.BASE_RADIUS, GLES30.GL_R32F) }
-        val squareMeans = squares.use { box(it, Guided.BASE_RADIUS, GLES30.GL_R32F) }
-        val slope = gpu.texture(w, h, GLES30.GL_R32F)
-        val offset = gpu.texture(w, h, GLES30.GL_R32F)
-        means.use { m ->
-            squareMeans.use { s ->
-                gpu.run(Shaders.PHONE_BASE, w, h, samplers = listOf(m, s), images = listOf(slope, offset)) {
-                    float("eps", Guided.BASE_EPS)
-                    ints("size", w, h)
+        val guide = thick(logs)
+        val squares = gpu.texture(w, h, r32)
+        // The log luminance's squares (PHONE_LOG's second output) aren't needed: their texture takes the guide's products
+        gpu.run(Shaders.PHONE_PRODUCTS, w, h, samplers = listOf(guide, logs), images = listOf(products, squares)) { ints("size", w, h) }
+        val logMeans = logs.use { box(it, Guided.BASE_RADIUS, r32) }
+        val guideMeans = box(guide, Guided.BASE_RADIUS, r32)
+        val productMeans = products.use { box(it, Guided.BASE_RADIUS, r32) }
+        val squareMeans = squares.use { box(it, Guided.BASE_RADIUS, r32) }
+        val slope = gpu.texture(w, h, r32)
+        val offset = gpu.texture(w, h, r32)
+        guideMeans.use { g ->
+            logMeans.use { l ->
+                productMeans.use { c ->
+                    squareMeans.use { q ->
+                        gpu.run(Shaders.PHONE_CROSS, w, h, samplers = listOf(g, l, c, q), images = listOf(slope, offset)) {
+                            float("eps", Guided.BASE_EPS)
+                            ints("size", w, h)
+                        }
+                    }
                 }
             }
         }
-        val slopes = slope.use { box(it, Guided.BASE_RADIUS, GLES30.GL_R32F) }
-        val offsets = offset.use { box(it, Guided.BASE_RADIUS, GLES30.GL_R32F) }
-        val out = gpu.texture(w, h, GLES30.GL_R32F)
+        val slopes = slope.use { box(it, Guided.BASE_RADIUS, r32) }
+        val offsets = offset.use { box(it, Guided.BASE_RADIUS, r32) }
+        val out = gpu.texture(w, h, r32)
         slopes.use { a ->
             offsets.use { b ->
-                gpu.run(Shaders.PHONE_CURVE, w, h, samplers = listOf(rgb, a, b), images = listOf(out)) {
-                    float("gain", short.toFloat())
-                    floats("knotX", curve.x.copyOf(Guided.CURVE_BINS))
-                    floats("knotY", curve.y.copyOf(Guided.CURVE_BINS))
-                    int("knots", curve.x.size)
-                    float("lowSlope", curve.lowSlope)
-                    float("highSlope", curve.highSlope)
-                    float("floorLevel", Guided.FLOOR)
-                    ints("size", w, h)
+                guide.use { t ->
+                    gpu.run(Shaders.PHONE_CURVE, w, h, samplers = listOf(rgb, a, b, t), images = listOf(out)) {
+                        float("gain", short.toFloat())
+                        floats("knotX", curve.x.copyOf(Guided.CURVE_BINS))
+                        floats("knotY", curve.y.copyOf(Guided.CURVE_BINS))
+                        int("knots", curve.x.size)
+                        float("lowSlope", curve.lowSlope)
+                        float("highSlope", curve.highSlope)
+                        float("floorLevel", Guided.FLOOR)
+                        ints("size", w, h)
+                    }
                 }
             }
         }

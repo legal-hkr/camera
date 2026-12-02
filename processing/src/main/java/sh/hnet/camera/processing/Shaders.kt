@@ -731,7 +731,10 @@ void main() {
 }
 """
 
-    /** D45 A: the log luminance (log2, held at [floorLevel]) of our linear picture at the highlights' gain, and its square, for its guided filter. */
+    /**
+     * D45 A: the log luminance (log2, held at [floorLevel]) of our linear picture at the highlights' gain, and its square (D53: unused – its texture
+     * takes [PHONE_PRODUCTS]' output after).
+     */
     const val PHONE_LOG = HEAD + GRID + """
 layout(binding = 0) uniform sampler2D rgb;
 layout(r32f, binding = 0) writeonly uniform highp image2D logs;
@@ -748,10 +751,15 @@ void main() {
 }
 """
 
-    /** The guided filter's coefficients (a, b) of the log luminance by itself, from its box means and those of its square: edges over √eps kept. */
-    const val PHONE_BASE = HEAD + GRID + """
-layout(binding = 0) uniform sampler2D means;
-layout(binding = 1) uniform sampler2D squareMeans;
+    /**
+     * D53: the guided filter's coefficients (a, b) of the log luminance by its closing (the guide), from their box means: the base a · guide + b follows
+     * the guide's edges over √eps and is the window's mean where the guide is flat.
+     */
+    const val PHONE_CROSS = HEAD + GRID + """
+layout(binding = 0) uniform sampler2D guideMeans;
+layout(binding = 1) uniform sampler2D logMeans;
+layout(binding = 2) uniform sampler2D crossMeans;
+layout(binding = 3) uniform sampler2D squareMeans;
 layout(r32f, binding = 0) writeonly uniform highp image2D slope;
 layout(r32f, binding = 1) writeonly uniform highp image2D offset;
 uniform float eps;
@@ -759,24 +767,95 @@ uniform ivec2 size;
 void main() {
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
     if (p.x >= size.x || p.y >= size.y) return;
-    float m = texelFetch(means, p, 0).r;
-    float variance = texelFetch(squareMeans, p, 0).r - m * m;
-    float a = variance / (variance + eps);
+    float g = texelFetch(guideMeans, p, 0).r;
+    float l = texelFetch(logMeans, p, 0).r;
+    float a = (texelFetch(crossMeans, p, 0).r - g * l) / (texelFetch(squareMeans, p, 0).r - g * g + eps);
     imageStore(slope, p, vec4(a));
-    imageStore(offset, p, vec4(m - a * m));
+    imageStore(offset, p, vec4(l - a * g));
+}
+"""
+
+    /**
+     * D53 (2 Dec 2026): one pass of a gray closing of the log luminance by a square – the maximum or minimum over 2 · [radius] + 1 pixels along one
+     * axis ([axis] 0 across, 1 down; the picture's edge held, as OpenCV's border leaves it out); `Developer.thick` runs them as the prototype's
+     * `cv2.morphologyEx(MORPH_CLOSE)`: maximum, then minimum, each along x and y – dark structures thinner than the square take their surroundings'
+     * value. The tone curve's base follows its edges ([PHONE_PRODUCTS], [PHONE_CROSS]).
+     */
+    const val PHONE_THICK = HEAD + GRID + """
+layout(binding = 0) uniform sampler2D src;
+layout(r32f, binding = 0) writeonly uniform highp image2D dst;
+uniform int radius;
+uniform int axis;
+uniform int takeMax;
+uniform ivec2 size;
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= size.x || p.y >= size.y) return;
+    ivec2 dir = axis == 0 ? ivec2(1, 0) : ivec2(0, 1);
+    float v = texelFetch(src, p, 0).r;
+    for (int k = 1; k <= radius; k++) {
+        float a = texelFetch(src, clamp(p + dir * k, ivec2(0), size - 1), 0).r;
+        float b = texelFetch(src, clamp(p - dir * k, ivec2(0), size - 1), 0).r;
+        v = takeMax != 0 ? max(v, max(a, b)) : min(v, min(a, b));
+    }
+    imageStore(dst, p, vec4(v));
+}
+"""
+
+    /** D53: the guided filter's products – the guide (the closing) times the log luminance, and the guide squared – for their box means. */
+    const val PHONE_PRODUCTS = HEAD + GRID + """
+layout(binding = 0) uniform sampler2D guide;
+layout(binding = 1) uniform sampler2D logs;
+layout(r32f, binding = 0) writeonly uniform highp image2D products;
+layout(r32f, binding = 1) writeonly uniform highp image2D squares;
+uniform ivec2 size;
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= size.x || p.y >= size.y) return;
+    float g = texelFetch(guide, p, 0).r;
+    imageStore(products, p, vec4(g * texelFetch(logs, p, 0).r));
+    imageStore(squares, p, vec4(g * g));
+}
+"""
+
+    /**
+     * D53: each [factor]² block's spread (standard deviation) of the log2 luminance at the highlights' [gain], held at the floor – how flat our picture is
+     * there, which weighs the tone curve's pairs (the prototype's `curve.flatness`), read straight from the picture.
+     */
+    const val FLATNESS = HEAD + GRID + """
+layout(binding = 0) uniform sampler2D rgb;
+layout(r32f, binding = 0) writeonly uniform highp image2D dst;
+uniform float gain;
+uniform float floorLevel;
+uniform int factor;
+uniform ivec2 outSize;
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= outSize.x || p.y >= outSize.y) return;
+    float sum = 0.0;
+    float squaresSum = 0.0;
+    for (int y = 0; y < factor; y++) for (int x = 0; x < factor; x++) {
+        float l = log2(max(dot(texelFetch(rgb, p * factor + ivec2(x, y), 0).rgb * gain, LUMA), floorLevel));
+        sum += l;
+        squaresSum += l * l;
+    }
+    float n = float(factor * factor);
+    float mean = sum / n;
+    imageStore(dst, p, vec4(sqrt(max(squaresSum / n - mean * mean, 0.0))));
 }
 """
 
     /**
      * D45 A (29 Nov 2026): the tone curve fitted to the phone's photo, in place of our own tone mapping. It takes the edge-aware base of our log
-     * luminance at the highlights' gain (the guided filter's box-averaged coefficients) through the knots (log2 to log2, linear between them, the end
-     * slopes beyond), the finer detail added back as the scene has it – pixel by pixel the curve's flat top left a sunny view's fine contrast at half
-     * ours. At most white; written sRGB-encoded as [CURVE]'s value is, for [TONE_OUT].
+     * luminance at the highlights' gain (D53: guided by its [PHONE_THICK] closing, through the guided filter's box-averaged coefficients) through the knots
+     * (log2 to log2, linear between them, the end slopes beyond), the finer detail added back as the scene has it – pixel by pixel the curve's flat top
+     * left a sunny view's fine contrast at half ours. At most white; written sRGB-encoded as [CURVE]'s value is, for [TONE_OUT].
      */
     const val PHONE_CURVE = HEAD + GRID + """
 layout(binding = 0) uniform sampler2D rgb;
 layout(binding = 1) uniform sampler2D slope;
 layout(binding = 2) uniform sampler2D offset;
+layout(binding = 3) uniform sampler2D thick;
 layout(r32f, binding = 0) writeonly uniform highp image2D dst;
 uniform float gain;
 uniform float knotX[64];
@@ -791,7 +870,7 @@ void main() {
     if (p.x >= size.x || p.y >= size.y) return;
     float lum = dot(texelFetch(rgb, p, 0).rgb * gain, LUMA);
     float l = log2(max(lum, floorLevel));
-    float base = texelFetch(slope, p, 0).r * l + texelFetch(offset, p, 0).r;
+    float base = texelFetch(slope, p, 0).r * texelFetch(thick, p, 0).r + texelFetch(offset, p, 0).r;
     float mapped;
     if (base < knotX[0]) {
         mapped = knotY[0] + (base - knotX[0]) * lowSlope;
@@ -815,7 +894,7 @@ void main() {
 
     /** The phone's look's programs, compiled with the warm-up (it develops without a photo of the phone). */
     val PHONE_PROGRAMS: List<String> get() = listOf(
-        PHONE_LOG, PHONE_BASE, PHONE_CURVE, PHONE_APPLY, DETAIL_LIGHTNESS, DETAIL_SQUARE, DETAIL_COLLAPSE, DETAIL_FINISH, pyrDown("r32f"), boxDirect("r32f"),
+        PHONE_LOG, PHONE_THICK, PHONE_PRODUCTS, PHONE_CROSS, FLATNESS, PHONE_CURVE, PHONE_APPLY, DETAIL_LIGHTNESS, DETAIL_SQUARE, DETAIL_COLLAPSE, DETAIL_FINISH, pyrDown("r32f"), boxRows("r32f"), boxColumns("r32f"),
         GAIN_FROM_SCENE, DOWN_MEAN_SINGLE,
     )
 
