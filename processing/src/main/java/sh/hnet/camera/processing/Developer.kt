@@ -631,63 +631,82 @@ private class Pass(
     }
 
     /**
-     * Our linear picture at the highlights' gain through the phone's tone curve ([Shaders.PHONE_CURVE]), as our own curve's value: the curve on the
-     * edge-aware base of the log luminance (D53: the guided filter of it by its [median], radius [Guided.BASE_RADIUS] – the median's edges kept, its
-     * flat parts the window's mean; one channel per texture), the finer detail kept.
+     * Our linear picture at the highlights' gain through the phone's tone curve ([Shaders.PHONE_LIFT], [Shaders.PHONE_CURVE]), as our own curve's value:
+     * the curve on the edge-aware base of the log luminance (D53: the guided filter of it by its [median], radius [Guided.BASE_RADIUS]), its lift over
+     * the base evened out by a guided filter by the log luminance (radius [Guided.LIFT_RADIUS]) and added to the log luminance, so the finer detail
+     * stays; one channel per texture.
      */
     private fun phoneCurve(rgb: Texture, short: Double, curve: Guided.Curve): Texture {
         val w = rgb.width
         val h = rgb.height
-        val r32 = GLES30.GL_R32F
-        val logs = gpu.texture(w, h, r32)
-        val products = gpu.texture(w, h, r32)
-        gpu.run(Shaders.PHONE_LOG, w, h, samplers = listOf(rgb), images = listOf(logs, products)) {
+        val logs = gpu.texture(w, h, GLES30.GL_R32F)
+        gpu.run(Shaders.PHONE_LOG, w, h, samplers = listOf(rgb), images = listOf(logs)) {
             float("gain", short.toFloat())
             float("floorLevel", Guided.FLOOR)
             ints("size", w, h)
         }
-        val guide = median(logs)
+        val lift = median(logs).use { guide ->
+            val (slopes, offsets) = guidedCoefficients(guide, logs, Guided.BASE_RADIUS, Guided.BASE_EPS)
+            val out = gpu.texture(w, h, GLES30.GL_R32F)
+            slopes.use { a ->
+                offsets.use { b ->
+                    gpu.run(Shaders.PHONE_LIFT, w, h, samplers = listOf(a, b, guide), images = listOf(out)) {
+                        floats("knotX", curve.x.copyOf(Guided.CURVE_BINS))
+                        floats("knotY", curve.y.copyOf(Guided.CURVE_BINS))
+                        int("knots", curve.x.size)
+                        float("lowSlope", curve.lowSlope)
+                        float("highSlope", curve.highSlope)
+                        ints("size", w, h)
+                    }
+                }
+            }
+            out
+        }
+        // The lift evened out over places of like lightness: guided by the log luminance
+        val (slopes, offsets) = lift.use { lifted -> logs.use { guidedCoefficients(guide = it, picture = lifted, radius = Guided.LIFT_RADIUS, eps = Guided.LIFT_EPS) } }
+        val out = gpu.texture(w, h, GLES30.GL_R32F)
+        slopes.use { a ->
+            offsets.use { b ->
+                gpu.run(Shaders.PHONE_CURVE, w, h, samplers = listOf(rgb, a, b), images = listOf(out)) {
+                    float("gain", short.toFloat())
+                    float("floorLevel", Guided.FLOOR)
+                    ints("size", w, h)
+                }
+            }
+        }
+        return out
+    }
+
+    /**
+     * D53: a guided filter's box-averaged coefficients (a, b) of [picture] by [guide] ([Shaders.PHONE_PRODUCTS], box means of radius [radius],
+     * [Shaders.PHONE_CROSS], their box means again): a · guide + b is the filtered picture. Both stay their caller's.
+     */
+    private fun guidedCoefficients(guide: Texture, picture: Texture, radius: Int, eps: Float): Pair<Texture, Texture> {
+        val w = guide.width
+        val h = guide.height
+        val r32 = GLES30.GL_R32F
+        val products = gpu.texture(w, h, r32)
         val squares = gpu.texture(w, h, r32)
-        // The log luminance's squares (PHONE_LOG's second output) aren't needed: their texture takes the guide's products
-        gpu.run(Shaders.PHONE_PRODUCTS, w, h, samplers = listOf(guide, logs), images = listOf(products, squares)) { ints("size", w, h) }
-        val logMeans = logs.use { box(it, Guided.BASE_RADIUS, r32) }
-        val guideMeans = box(guide, Guided.BASE_RADIUS, r32)
-        val productMeans = products.use { box(it, Guided.BASE_RADIUS, r32) }
-        val squareMeans = squares.use { box(it, Guided.BASE_RADIUS, r32) }
+        gpu.run(Shaders.PHONE_PRODUCTS, w, h, samplers = listOf(guide, picture), images = listOf(products, squares)) { ints("size", w, h) }
+        val guideMeans = box(guide, radius, r32)
+        val pictureMeans = box(picture, radius, r32)
+        val productMeans = products.use { box(it, radius, r32) }
+        val squareMeans = squares.use { box(it, radius, r32) }
         val slope = gpu.texture(w, h, r32)
         val offset = gpu.texture(w, h, r32)
         guideMeans.use { g ->
-            logMeans.use { l ->
+            pictureMeans.use { m ->
                 productMeans.use { c ->
                     squareMeans.use { q ->
-                        gpu.run(Shaders.PHONE_CROSS, w, h, samplers = listOf(g, l, c, q), images = listOf(slope, offset)) {
-                            float("eps", Guided.BASE_EPS)
+                        gpu.run(Shaders.PHONE_CROSS, w, h, samplers = listOf(g, m, c, q), images = listOf(slope, offset)) {
+                            float("eps", eps)
                             ints("size", w, h)
                         }
                     }
                 }
             }
         }
-        val slopes = slope.use { box(it, Guided.BASE_RADIUS, r32) }
-        val offsets = offset.use { box(it, Guided.BASE_RADIUS, r32) }
-        val out = gpu.texture(w, h, r32)
-        slopes.use { a ->
-            offsets.use { b ->
-                guide.use { t ->
-                    gpu.run(Shaders.PHONE_CURVE, w, h, samplers = listOf(rgb, a, b, t), images = listOf(out)) {
-                        float("gain", short.toFloat())
-                        floats("knotX", curve.x.copyOf(Guided.CURVE_BINS))
-                        floats("knotY", curve.y.copyOf(Guided.CURVE_BINS))
-                        int("knots", curve.x.size)
-                        float("lowSlope", curve.lowSlope)
-                        float("highSlope", curve.highSlope)
-                        float("floorLevel", Guided.FLOOR)
-                        ints("size", w, h)
-                    }
-                }
-            }
-        }
-        return out
+        return slope.use { box(it, radius, r32) } to offset.use { box(it, radius, r32) }
     }
 
     /**

@@ -149,6 +149,13 @@ internal object Guided {
     const val BASE_EPS = 0.25f
 
     /**
+     * The curve's lift over the base evened out (D53, 3 Dec 2026): a guided filter by our log luminance, this radius, edges over √[LIFT_EPS] stops kept
+     * – a plate's "911" had lighter cores (the median keeps a 10 px stroke's core and takes its edges away).
+     */
+    const val LIFT_RADIUS = 8
+    const val LIFT_EPS = 0.04f
+
+    /**
      * The robust curve fit (D53): the flatness weight's width (stops), the second pass' limit (stops off the first curve), the least and the most slope
      * kept between knots – next to a tone the photo covers (a sky inside its frame) the bins below can hold other things the phone made much darker (a
      * pole), and a cliff there (slope 20) turned a sky's own gradient outside the photo's frame into a dark oval (the owner, 2 Dec 2026).
