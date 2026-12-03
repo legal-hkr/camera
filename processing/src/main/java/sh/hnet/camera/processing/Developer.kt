@@ -613,17 +613,15 @@ private class Pass(
         }
 
     /**
-     * D53: the log luminance's gray closing by a [Guided.THICK] square (dark structures thinner than it take their surroundings' value) – a maximum,
-     * then a minimum, each along x and y ([Shaders.PHONE_THICK]). [logs] stays its caller's.
+     * D53: the log luminance's median over 15 pixels along x, then y ([Shaders.PHONE_MEDIAN]), the tone curve base's guide. [logs] stays
+     * its caller's.
      */
-    private fun thick(logs: Texture): Texture {
+    private fun median(logs: Texture): Texture {
         var at = logs
-        for ((takeMax, axis) in listOf(1 to 0, 1 to 1, 0 to 0, 0 to 1)) {
+        for (axis in 0..1) {
             val next = gpu.texture(at.width, at.height, GLES30.GL_R32F)
-            gpu.run(Shaders.PHONE_THICK, at.width, at.height, samplers = listOf(at), images = listOf(next)) {
-                int("radius", Guided.THICK / 2)
+            gpu.run(Shaders.PHONE_MEDIAN, at.width, at.height, samplers = listOf(at), images = listOf(next)) {
                 int("axis", axis)
-                int("takeMax", takeMax)
                 ints("size", at.width, at.height)
             }
             if (at !== logs) at.close()
@@ -634,8 +632,8 @@ private class Pass(
 
     /**
      * Our linear picture at the highlights' gain through the phone's tone curve ([Shaders.PHONE_CURVE]), as our own curve's value: the curve on the
-     * edge-aware base of the log luminance (D53: the guided filter of it by its [thick] closing, radius [Guided.BASE_RADIUS] – the closing's edges kept,
-     * its flat parts the window's mean; one channel per texture), the finer detail kept.
+     * edge-aware base of the log luminance (D53: the guided filter of it by its [median], radius [Guided.BASE_RADIUS] – the median's edges kept, its
+     * flat parts the window's mean; one channel per texture), the finer detail kept.
      */
     private fun phoneCurve(rgb: Texture, short: Double, curve: Guided.Curve): Texture {
         val w = rgb.width
@@ -648,7 +646,7 @@ private class Pass(
             float("floorLevel", Guided.FLOOR)
             ints("size", w, h)
         }
-        val guide = thick(logs)
+        val guide = median(logs)
         val squares = gpu.texture(w, h, r32)
         // The log luminance's squares (PHONE_LOG's second output) aren't needed: their texture takes the guide's products
         gpu.run(Shaders.PHONE_PRODUCTS, w, h, samplers = listOf(guide, logs), images = listOf(products, squares)) { ints("size", w, h) }

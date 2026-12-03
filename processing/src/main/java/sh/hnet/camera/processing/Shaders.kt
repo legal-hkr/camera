@@ -752,7 +752,7 @@ void main() {
 """
 
     /**
-     * D53: the guided filter's coefficients (a, b) of the log luminance by its closing (the guide), from their box means: the base a · guide + b follows
+     * D53: the guided filter's coefficients (a, b) of the log luminance by its median (the guide), from their box means: the base a · guide + b follows
      * the guide's edges over √eps and is the window's mean where the guide is flat.
      */
     const val PHONE_CROSS = HEAD + GRID + """
@@ -776,33 +776,36 @@ void main() {
 """
 
     /**
-     * D53 (2 Dec 2026): one pass of a gray closing of the log luminance by a square – the maximum or minimum over 2 · [radius] + 1 pixels along one
-     * axis ([axis] 0 across, 1 down; the picture's edge held, as OpenCV's border leaves it out); `Developer.thick` runs them as the prototype's
-     * `cv2.morphologyEx(MORPH_CLOSE)`: maximum, then minimum, each along x and y – dark structures thinner than the square take their surroundings'
-     * value. The tone curve's base follows its edges ([PHONE_PRODUCTS], [PHONE_CROSS]).
+     * D53 (3 Dec 2026): one pass of the tone curve's guide – the median of 15 values (TAPS) of the log luminance along one axis ([axis] 0 across,
+     * 1 down; the picture's edge held, as SciPy's `median_filter(mode="nearest")`); `Developer.median` runs it along x, then y. Thin structures go
+     * either way (dark branches on a sky, bright letters on a screen), large edges stay; the base follows its edges ([PHONE_PRODUCTS], [PHONE_CROSS]).
      */
-    const val PHONE_THICK = HEAD + GRID + """
+    const val PHONE_MEDIAN = HEAD + GRID + """
 layout(binding = 0) uniform sampler2D src;
 layout(r32f, binding = 0) writeonly uniform highp image2D dst;
-uniform int radius;
 uniform int axis;
-uniform int takeMax;
 uniform ivec2 size;
+const int TAPS = 15;
 void main() {
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
     if (p.x >= size.x || p.y >= size.y) return;
     ivec2 dir = axis == 0 ? ivec2(1, 0) : ivec2(0, 1);
-    float v = texelFetch(src, p, 0).r;
-    for (int k = 1; k <= radius; k++) {
-        float a = texelFetch(src, clamp(p + dir * k, ivec2(0), size - 1), 0).r;
-        float b = texelFetch(src, clamp(p - dir * k, ivec2(0), size - 1), 0).r;
-        v = takeMax != 0 ? max(v, max(a, b)) : min(v, min(a, b));
+    float v[TAPS];
+    for (int k = 0; k < TAPS; k++) v[k] = texelFetch(src, clamp(p + dir * (k - TAPS / 2), ivec2(0), size - 1), 0).r;
+    // Selection of the smallest up to the middle place, with fixed bounds (unrolled, kept in registers on Mali): the middle value is the median
+    for (int i = 0; i <= TAPS / 2; i++) {
+        for (int j = i + 1; j < TAPS; j++) {
+            float a = v[i];
+            float b = v[j];
+            v[i] = min(a, b);
+            v[j] = max(a, b);
+        }
     }
-    imageStore(dst, p, vec4(v));
+    imageStore(dst, p, vec4(v[TAPS / 2]));
 }
 """
 
-    /** D53: the guided filter's products – the guide (the closing) times the log luminance, and the guide squared – for their box means. */
+    /** D53: the guided filter's products – the guide (the median) times the log luminance, and the guide squared – for their box means. */
     const val PHONE_PRODUCTS = HEAD + GRID + """
 layout(binding = 0) uniform sampler2D guide;
 layout(binding = 1) uniform sampler2D logs;
@@ -847,7 +850,7 @@ void main() {
 
     /**
      * D45 A (29 Nov 2026): the tone curve fitted to the phone's photo, in place of our own tone mapping. It takes the edge-aware base of our log
-     * luminance at the highlights' gain (D53: guided by its [PHONE_THICK] closing, through the guided filter's box-averaged coefficients) through the knots
+     * luminance at the highlights' gain (D53: guided by its [PHONE_MEDIAN] median, through the guided filter's box-averaged coefficients) through the knots
      * (log2 to log2, linear between them, the end slopes beyond), the finer detail added back as the scene has it – pixel by pixel the curve's flat top
      * left a sunny view's fine contrast at half ours. At most white; written sRGB-encoded as [CURVE]'s value is, for [TONE_OUT].
      */
@@ -855,7 +858,7 @@ void main() {
 layout(binding = 0) uniform sampler2D rgb;
 layout(binding = 1) uniform sampler2D slope;
 layout(binding = 2) uniform sampler2D offset;
-layout(binding = 3) uniform sampler2D thick;
+layout(binding = 3) uniform sampler2D guide;
 layout(r32f, binding = 0) writeonly uniform highp image2D dst;
 uniform float gain;
 uniform float knotX[64];
@@ -870,7 +873,7 @@ void main() {
     if (p.x >= size.x || p.y >= size.y) return;
     float lum = dot(texelFetch(rgb, p, 0).rgb * gain, LUMA);
     float l = log2(max(lum, floorLevel));
-    float base = texelFetch(slope, p, 0).r * texelFetch(thick, p, 0).r + texelFetch(offset, p, 0).r;
+    float base = texelFetch(slope, p, 0).r * texelFetch(guide, p, 0).r + texelFetch(offset, p, 0).r;
     float mapped;
     if (base < knotX[0]) {
         mapped = knotY[0] + (base - knotX[0]) * lowSlope;
@@ -894,7 +897,7 @@ void main() {
 
     /** The phone's look's programs, compiled with the warm-up (it develops without a photo of the phone). */
     val PHONE_PROGRAMS: List<String> get() = listOf(
-        PHONE_LOG, PHONE_THICK, PHONE_PRODUCTS, PHONE_CROSS, FLATNESS, PHONE_CURVE, PHONE_APPLY, DETAIL_LIGHTNESS, DETAIL_SQUARE, DETAIL_COLLAPSE, DETAIL_FINISH, pyrDown("r32f"), boxRows("r32f"), boxColumns("r32f"),
+        PHONE_LOG, PHONE_MEDIAN, PHONE_PRODUCTS, PHONE_CROSS, FLATNESS, PHONE_CURVE, PHONE_APPLY, DETAIL_LIGHTNESS, DETAIL_SQUARE, DETAIL_COLLAPSE, DETAIL_FINISH, pyrDown("r32f"), boxRows("r32f"), boxColumns("r32f"),
         GAIN_FROM_SCENE, DOWN_MEAN_SINGLE,
     )
 
