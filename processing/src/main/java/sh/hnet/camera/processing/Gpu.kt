@@ -27,7 +27,14 @@ internal class Gpu(share: Gpu? = null, private val cache: File? = null) : AutoCl
     private val live = LinkedHashSet<Texture>()
     private val forget: (Texture) -> Unit = { synchronized(live) { live -= it } }
 
-    private fun keep(texture: Texture) = texture.also { synchronized(live) { live += it } }
+    private fun keep(texture: Texture) = texture.also {
+        synchronized(live) { live += it }
+        onAllocate?.invoke()
+    }
+
+    /** Called after every texture made (the development's peak of memory). */
+    @Volatile
+    var onAllocate: (() -> Unit)? = null
 
     /** The textures made and not yet closed (what a step that failed left behind is what it adds to them). */
     fun open(): Set<Texture> = synchronized(live) { live.toSet() }
@@ -56,6 +63,9 @@ internal class Gpu(share: Gpu? = null, private val cache: File? = null) : AutoCl
             check(EGL14.eglMakeCurrent(display, pbuffer, pbuffer, made)) { "EGL context not made current" }
             val version = GLES20.glGetString(GLES20.GL_VERSION).orEmpty()
             check("OpenGL ES 3.1" in version || "OpenGL ES 3.2" in version) { "no OpenGL ES 3.1 ($version)" }
+            // Some programs run 256 invocations a group (16 × 16, 64 × 4); ES 3.1 promises only 128: such a GPU says so here, not by a failed step later
+            val invocations = IntArray(1).also { GLES20.glGetIntegerv(GLES31.GL_MAX_COMPUTE_WORK_GROUP_INVOCATIONS, it, 0) }[0]
+            check(invocations >= WORK_GROUP_INVOCATIONS) { "work groups of at most $invocations invocations" }
         } catch (e: Exception) {
             EGL14.eglMakeCurrent(display, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
             if (pbuffer != EGL14.EGL_NO_SURFACE) EGL14.eglDestroySurface(display, pbuffer)
@@ -199,8 +209,8 @@ internal class Gpu(share: Gpu? = null, private val cache: File? = null) : AutoCl
             if (channels == 4) {
                 floats.get(out)
             } else {
-                val all = FloatArray(count * 4).also { floats.get(it) }
-                for (i in 0 until count) for (c in 0 until channels) out[i * channels + c] = all[i * 4 + c]
+                // Straight from the mapping: no full four-channel copy on the Java heap
+                for (i in 0 until count) for (c in 0 until channels) out[i * channels + c] = floats.get(i * 4 + c)
             }
             GLES30.glUnmapBuffer(GLES31.GL_SHADER_STORAGE_BUFFER)
             return out
@@ -362,6 +372,9 @@ internal class Gpu(share: Gpu? = null, private val cache: File? = null) : AutoCl
         const val SAMPLER_UNITS = 5
         const val IMAGE_UNITS = 3
 
+        /** The largest work group the programs use. */
+        const val WORK_GROUP_INVOCATIONS = 256
+
         /** More GL error flags than a context can hold at once (one per kind). */
         const val MAX_QUEUED_ERRORS = 8
     }
@@ -391,8 +404,11 @@ internal class Texture(
     var closed = false
         private set
 
+    private val closing = java.util.concurrent.atomic.AtomicBoolean(false)
+
     override fun close() {
-        if (closed) return
+        // Once, whichever thread comes first: a second delete could take a name the GL has given another texture meanwhile
+        if (!closing.compareAndSet(false, true)) return
         closed = true
         GLES20.glDeleteTextures(1, intArrayOf(id), 0)
         onClose(this)

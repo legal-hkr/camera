@@ -931,6 +931,9 @@ class CameraEngine(context: Context) {
         val time = preview.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: return missed("no exposure")
         val iso = preview.get(CaptureResult.SENSOR_SENSITIVITY) ?: return missed("no iso")
         val focus = preview.get(CaptureResult.LENS_FOCUS_DISTANCE)
+        // The camera's own photo of the moment first (from its buffer: no wait), before the processing gets ready – D50 saves it as the photo, so its
+        // moment is the press's; the series right after both
+        val guide = still?.let { guideStill(it, session, device, request) }
         if (!sink.begin(SERIES_FRAMES, out.reader.width, out.reader.height)) return missed("processing refused")
         val hlg = _state.value.range == PictureRange.HLG
         val shotZoom = controls.zoom
@@ -965,8 +968,6 @@ class CameraEngine(context: Context) {
         var startedAt = 0L
         val started = CompletableDeferred<Unit>()
         val realtime = request.camera.sensorRealtime
-        // The camera's own photo of the moment first (from its buffer: no wait), the series right after it
-        val guide = still?.let { guideStill(it, session, device, request) }
         out.drain()
         val takenAt = System.currentTimeMillis()
         val seriesFrom = SystemClock.uptimeMillis()
@@ -982,12 +983,14 @@ class CameraEngine(context: Context) {
             override fun onCaptureCompleted(session: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult) {
                 if (request.tag != SERIES_TAG) return
                 // A lens' raw image is described by that lens' own result
+                // None for the lens: its image still comes and is left out as without a result (not counted as lost too)
                 val own = if (lens != null) result.physicalCameraTotalResults[lens] else result
-                if (own == null) lost += result.frameNumber else results.trySend(own)
+                if (own != null) results.trySend(own)
             }
 
             override fun onCaptureFailed(session: CameraCaptureSession, request: CaptureRequest, failure: CaptureFailure) {
-                if (request.tag == SERIES_TAG) lost += failure.frameNumber
+                // A failure whose image was captured still delivers it (left out then as without a result)
+                if (request.tag == SERIES_TAG && !failure.wasImageCaptured()) lost += failure.frameNumber
             }
 
             override fun onCaptureBufferLost(session: CameraCaptureSession, request: CaptureRequest, target: Surface, frameNumber: Long) {

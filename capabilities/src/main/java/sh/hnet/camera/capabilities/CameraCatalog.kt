@@ -177,11 +177,11 @@ object CameraCatalog {
                 if (own.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)?.contains(CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_RAW) != true) return@mapNotNull null
                 own.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)?.let { sizes(it, ImageFormat.RAW_SENSOR).maxByOrNull { size -> size.width.toLong() * size.height } }?.let { lens to it }
             }.toMap() else emptyMap(),
-            // The back camera's only (the reference phone's main lens; a front camera's own large mode isn't "50 MP"), and only a quad Bayer sensor (binning
-            // 2 × 2, a 2 × 2 color pattern): its rearrangement to Bayer would scramble a plain Bayer raw
             stabilizationSwitchable = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION)?.let {
                 CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_OFF in it && CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON in it
             } == true,
+            // The back camera's only (the reference phone's main lens; a front camera's own large mode isn't "50 MP"), and only a quad Bayer sensor (binning
+            // 2 × 2, a 2 × 2 color pattern): its rearrangement to Bayer would scramble a plain Bayer raw
             raw50 = if (CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_RAW in capabilities && facing == CameraMetadata.LENS_FACING_BACK &&
                 chars.get(CameraCharacteristics.SENSOR_INFO_BINNING_FACTOR)?.let { it.width == 2 && it.height == 2 } == true &&
                 chars.get(CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT) in 0..3

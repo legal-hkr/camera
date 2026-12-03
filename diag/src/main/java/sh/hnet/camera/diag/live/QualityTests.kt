@@ -22,8 +22,10 @@ import android.hardware.camera2.CaptureResult
 import android.hardware.camera2.DngCreator
 import android.hardware.camera2.TotalCaptureResult
 import android.hardware.camera2.params.OutputConfiguration
+import android.hardware.camera2.params.SessionConfiguration
 import android.hardware.camera2.params.StreamConfigurationMap
 import android.media.Image
+import android.os.Build
 import android.os.SystemClock
 import android.util.Range
 import android.util.Size
@@ -40,6 +42,7 @@ import kotlin.math.ln
 import kotlin.math.pow
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -175,6 +178,12 @@ class QualityTests(context: Context, private val preview: PreviewHost) {
     }
 
     private fun chars(id: String) = manager.getCameraCharacteristics(id)
+
+    /** The camera's own answer whether a session of [outputs] can run (Android 15+; nothing is configured). Null when it can't be asked. */
+    private fun supported(id: String, outputs: List<OutputConfiguration>): Boolean? = runCatching {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.VANILLA_ICE_CREAM || !manager.isCameraDeviceSetupSupported(id)) return null
+        manager.getCameraDeviceSetup(id).isSessionConfigurationSupported(SessionConfiguration(SessionConfiguration.SESSION_REGULAR, outputs))
+    }.getOrNull()
     private fun map(chars: CameraCharacteristics): StreamConfigurationMap = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)!!
     private fun zoomRange(chars: CameraCharacteristics): Range<Float> = chars.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE) ?: Range(1f, 1f)
     private fun previewSize(map: StreamConfigurationMap) = Size(1920, 1080).takeIf { map.getOutputSizes(SurfaceTexture::class.java).contains(it) } ?: Size(1280, 720)
@@ -266,7 +275,9 @@ class QualityTests(context: Context, private val preview: PreviewHost) {
         val format = if (largest(map, ImageFormat.JPEG_R) != null) ImageFormat.JPEG_R else ImageFormat.JPEG
         val size = largest(map, format)!!
         ImageQueue(imageReader(size.width, size.height, format, 2), thread).use { queue ->
-            val session = device.session(listOf(OutputConfiguration(surface), OutputConfiguration(queue.reader.surface)), thread)
+            val outputs = listOf(OutputConfiguration(surface), OutputConfiguration(queue.reader.surface))
+            if (supported(device.id, outputs) != true) return buildJsonObject { put("skipped", "session not confirmed") }
+            val session = device.session(outputs, thread)
             try {
                 device.repeating(session, thread, listOf(surface)) { set(CaptureRequest.CONTROL_ZOOM_RATIO, zoom) }
                 delay(1500)
@@ -580,9 +591,13 @@ class QualityTests(context: Context, private val preview: PreviewHost) {
         val folder = "process_${Media.stamp()}_cam$id"
         val surface = preview.surface(previewSize(map(chars)))
         processSteps.edit(commit = true) { putString("step", "GPU context") }
+        var made: Developer? = null
         val developer = try {
-            withContext(Dispatchers.Default) { Developer() }
+            withContext(Dispatchers.Default) { Developer().also { made = it } }
         } catch (e: CancellationException) {
+            // Canceled while being made: the contexts and threads made go
+            made?.let { withContext(NonCancellable + Dispatchers.Default) { it.close() } }
+            processSteps.edit(commit = true) { clear() }
             throw e
         } catch (e: Throwable) {
             processSteps.edit(commit = true) { clear() }
@@ -625,6 +640,8 @@ class QualityTests(context: Context, private val preview: PreviewHost) {
                                 numbers += index
                                 if (first == null) first = meta
                             }
+                            // The GPU has the frame: the app closing now is the camera's remaining series', not the GPU's
+                            processSteps.edit(commit = true) { putString("step", "camera: the rest of the series") }
                         }
                     })
                     if (refused.isNotEmpty()) put("framesNotDescribed", jsonOf(refused.distinct()))
@@ -639,7 +656,7 @@ class QualityTests(context: Context, private val preview: PreviewHost) {
                     put("gpu", buildJsonObject { put("skipped", "no RAW frame the development can describe") })
                 }
             }
-            val guide = cameraJpeg?.let { guideOf(it, chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0) }
+            val guide = cameraJpeg?.let { jpeg -> withContext(Dispatchers.Default) { guideOf(jpeg, chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0) } }
             val gpu = try {
                 gpuDevelopment(developer, into, numbers, folder, meta, metadata, guide)
             } catch (e: CancellationException) {
@@ -661,7 +678,10 @@ class QualityTests(context: Context, private val preview: PreviewHost) {
             }
             return result
         } finally {
-            withContext(Dispatchers.Default) { developer.close() }
+            // A run that ended by an error or a cancel isn't the app closing mid-step: the marker goes (a process that dies never gets here)
+            processSteps.edit(commit = true) { clear() }
+            // Also when the test is canceled (its screen closed): the GPU contexts and the series' frames go
+            withContext(NonCancellable + Dispatchers.Default) { developer.close() }
         }
     }
 
@@ -693,7 +713,7 @@ class QualityTests(context: Context, private val preview: PreviewHost) {
         val neutral = result.get(CaptureResult.SENSOR_NEUTRAL_COLOR_POINT)
         return "image ${width}x$height, pre-correction ${pre?.width()}x${pre?.height()}, pixel array ${pixel?.width}x${pixel?.height}, cfa $cfa, neutral ${neutral != null}, " +
             "white ${chars.get(CameraCharacteristics.SENSOR_INFO_WHITE_LEVEL)}, black pattern ${chars.get(CameraCharacteristics.SENSOR_BLACK_LEVEL_PATTERN) != null}, " +
-            "color matrix ${chars.get(CameraCharacteristics.SENSOR_COLOR_TRANSFORM1) != null}"
+            "color matrix ${chars.get(CameraCharacteristics.SENSOR_COLOR_TRANSFORM1) != null}, noise profile ${result.get(CaptureResult.SENSOR_NOISE_PROFILE)?.isNotEmpty() == true}"
     }
 
     /**
@@ -895,7 +915,9 @@ class QualityTests(context: Context, private val preview: PreviewHost) {
         // Room for a whole burst: the frames wait in the reader while the DNGs are written, and a reader that is full drops what the camera sends
         ImageQueue(imageReader(size.width, size.height, ImageFormat.RAW_SENSOR, frames + 2), thread).use { queue ->
             val raw = OutputConfiguration(queue.reader.surface).apply { if (lens.physical) setPhysicalCameraId(lens.id) }
-            val session = device.session(listOf(OutputConfiguration(surface), raw), thread)
+            val outputs = listOf(OutputConfiguration(surface), raw)
+            if (supported(device.id, outputs) != true) return buildJsonObject { put("skipped", "session not confirmed") }
+            val session = device.session(outputs, thread)
             try {
                 val watch = ResultWatch()
                 device.repeating(session, thread, listOf(surface), callback = watch) { set(CaptureRequest.CONTROL_ZOOM_RATIO, zoom) }
@@ -954,41 +976,54 @@ class QualityTests(context: Context, private val preview: PreviewHost) {
             }.build()
         }
         val gyro = GyroLog(sensors).also { it.start(thread) }
-        session.captureBurstRequests(requests, thread.executor, object : CameraCaptureSession.CaptureCallback() {
-            override fun onCaptureCompleted(session: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult) {
-                results += result
-            }
+        // A frame the hand-on refused (the GPU's upload) is noted and the DNGs go on without handing on more
+        var keeping = keep
+        var keepError: String? = null
+        val written = try {
+            session.captureBurstRequests(requests, thread.executor, object : CameraCaptureSession.CaptureCallback() {
+                override fun onCaptureCompleted(session: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult) {
+                    results += result
+                }
 
-            override fun onCaptureBufferLost(session: CameraCaptureSession, request: CaptureRequest, target: Surface, frameNumber: Long) {
-                if (target == queue.reader.surface) lost.incrementAndGet()
-            }
-        })
-        val written = buildJsonArray {
-            for (i in 1..frames) {
-                val image = withTimeoutOrNull(10_000) { queue.next(11_000) } ?: break
-                image.use {
-                    val result = resultFor(results, it.timestamp, lens)
-                    val file = "${name}_${String.format(Locale.ROOT, "%02d", i)}.dng"
-                    if (result == null) {
-                        add(buildJsonObject { put("timestampNs", it.timestamp); put("error", "no capture result with this timestamp") })
-                    } else {
-                        writeDng(folder, file, lens.chars, result, it)
-                        // Each frame handed on while its buffer is still there (the GPU development in "process")
-                        keep?.invoke(i, it, result)
-                        add(buildJsonObject {
-                            put("file", file)
-                            put("timestampNs", it.timestamp)
-                            put("exposureMs", jsonOf(result.get(CaptureResult.SENSOR_EXPOSURE_TIME)?.div(1e6)))
-                            put("iso", jsonOf(result.get(CaptureResult.SENSOR_SENSITIVITY)))
-                            put("cropRegion", jsonOf(result.get(CaptureResult.SCALER_CROP_REGION)))
-                            put("rollingShutterSkewMs", jsonOf(result.get(CaptureResult.SENSOR_ROLLING_SHUTTER_SKEW)?.div(1e6)))
-                        })
+                override fun onCaptureBufferLost(session: CameraCaptureSession, request: CaptureRequest, target: Surface, frameNumber: Long) {
+                    if (target == queue.reader.surface) lost.incrementAndGet()
+                }
+            })
+            buildJsonArray {
+                for (i in 1..frames) {
+                    val image = withTimeoutOrNull(10_000) { queue.next(11_000) } ?: break
+                    image.use {
+                        val result = resultFor(results, it.timestamp, lens)
+                        val file = "${name}_${String.format(Locale.ROOT, "%02d", i)}.dng"
+                        if (result == null) {
+                            add(buildJsonObject { put("timestampNs", it.timestamp); put("error", "no capture result with this timestamp") })
+                        } else {
+                            writeDng(folder, file, lens.chars, result, it)
+                            // Each frame handed on while its buffer is still there (the GPU development in "process")
+                            keeping?.let { hand ->
+                                runCatching { hand(i, it, result) }.onFailure { e ->
+                                    if (e is CancellationException) throw e
+                                    keepError = "${e.javaClass.simpleName}: ${e.message}"
+                                    keeping = null
+                                    // The GPU is out of it: the app closing now is the camera's remaining series'
+                                    processSteps.edit(commit = true) { putString("step", "camera: the rest of the series") }
+                                }
+                            }
+                            add(buildJsonObject {
+                                put("file", file)
+                                put("timestampNs", it.timestamp)
+                                put("exposureMs", jsonOf(result.get(CaptureResult.SENSOR_EXPOSURE_TIME)?.div(1e6)))
+                                put("iso", jsonOf(result.get(CaptureResult.SENSOR_SENSITIVITY)))
+                                put("cropRegion", jsonOf(result.get(CaptureResult.SCALER_CROP_REGION)))
+                                put("rollingShutterSkewMs", jsonOf(result.get(CaptureResult.SENSOR_ROLLING_SHUTTER_SKEW)?.div(1e6)))
+                            })
+                        }
                     }
                 }
-            }
+            }.also { delay(300) }
+        } finally {
+            gyro.stop()
         }
-        delay(300)
-        gyro.stop()
         val gyroFile = "${name}_gyro.json"
         val samples = gyro.size
         withContext(Dispatchers.IO) { Media.writeDownload(resolver, folder, gyroFile, "application/json") { it.write(Json.encodeToString(JsonObject.serializer(), gyro.json()).toByteArray()) } }
@@ -997,6 +1032,7 @@ class QualityTests(context: Context, private val preview: PreviewHost) {
             put("iso", iso)
             put("frames", written)
             put("buffersLost", lost.get())
+            keepError?.let { put("handOnError", it) }
             put("gyroFile", gyroFile)
             put("gyroSamples", samples)
         }

@@ -1122,7 +1122,8 @@ class ViewfinderViewModel(app: Application) : AndroidViewModel(app) {
     private fun toldRawLens(): String? {
         if (_entry.value is Entry.Capture) return null
         val dng = _ui.value.settings.rawMode == RawMode.RAW && _ui.value.mode == Mode.PRO
-        val processing = _ui.value.mode == Mode.PHOTO && _ui.value.settings.ownProcessing
+        // Own processing only once the session took its raw stream: a camera that refused it (or can't be asked) gets no new session per lens
+        val processing = _ui.value.mode == Mode.PHOTO && _ui.value.settings.ownProcessing && engineState.value.processing
         if (!dng && !processing) return null
         return _shown.value?.takeIf { it.raw || it.processing }?.rawLens
     }
@@ -1777,8 +1778,9 @@ class ViewfinderViewModel(app: Application) : AndroidViewModel(app) {
                 // For another app: Review first, nothing saved here (SPEC §15.3)
                 if (_entry.value is Entry.Capture) {
                     val mirror = front && ui.settings.mirror
-                    // Another app gets no DNG (its request has none)
+                    // Another app gets no DNG (its request has none), nor a series (its place in the queue goes)
                     photo.raw?.close()
+                    series?.second?.close()
                     release()
                     _review.value = Review.Photo(photo, mirror, application.captures.preview(photo, mirror, REVIEW_PX))
                     return@withLock
@@ -1797,6 +1799,8 @@ class ViewfinderViewModel(app: Application) : AndroidViewModel(app) {
                 val seriesId = if (series != null) ++seriesShots else 0L
                 if (series != null) {
                     newestSeries = seriesId
+                    // The thumbnail's progress is this series' now: a Night photo still being put together no longer writes it
+                    newestNight = 0L
                     val picture = livePicture(photo.orientation, mirror, front)
                     _ui.update { it.copy(processProgress = 0f, pendingThumbnail = picture ?: it.pendingThumbnail) }
                 }
@@ -1826,7 +1830,7 @@ class ViewfinderViewModel(app: Application) : AndroidViewModel(app) {
                                 }
                                 // Developed in the queue's turn, then saved with its EXIF (the place too, where it was known at the shot)
                                 val processed = shot.develop(taken, photo.orientation, photo.takenAt, mirror) { share ->
-                                    if (newestSeries == seriesId) _ui.update { it.copy(processProgress = share) }
+                                    _ui.update { if (newestSeries == seriesId) it.copy(processProgress = share) else it }
                                 }
                                 val proxy = saving.await()
                                 when {

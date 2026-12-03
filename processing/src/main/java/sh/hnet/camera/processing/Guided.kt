@@ -140,12 +140,13 @@ internal object Guided {
     const val FIT_SHIFT = 1
 
     /**
-     * The tone curve's base (D53): the guided filter of the log luminance by its median over 15 pixels along rows, then columns ([Shaders.PHONE_MEDIAN]), this
+     * The tone curve's base (D53): the guided filter of the log luminance by its median over 15 pixels along rows, then columns, at least the
+     * luminance's own 3 × 3 mean ([Shaders.PHONE_MEDIAN]; radius 16 dimmed a window's thin frames on a dark wall by a third, the owner), this
      * radius (pixels), edges over √[BASE_EPS] stops kept. Where the median keeps an edge (a lamp, a TV's frame) the base keeps it; where it is flat –
      * thin dark branches against the sky, a screen's letters, noise – the base is the window's mean, so a branch takes the sky's lift, not a shadow's.
      * The owner saw the closing tried first, as the base a dark oval in a sky and noise between letters, as the guide blocks between lines of text.
      */
-    const val BASE_RADIUS = 16
+    const val BASE_RADIUS = 4
     const val BASE_EPS = 0.25f
 
     /**

@@ -773,13 +773,17 @@ void main() {
 
     /**
      * D53 (3 Dec 2026): one pass of the tone curve's guide – the median of 15 values (TAPS) of the log luminance along one axis ([axis] 0 across,
-     * 1 down; the picture's edge held, as SciPy's `median_filter(mode="nearest")`); `Developer.median` runs it along x, then y. Thin structures go
-     * either way (dark branches on a sky, bright letters on a screen), large edges stay; the base follows its edges ([PHONE_PRODUCTS], [PHONE_CROSS]).
+     * 1 down; the picture's edge held, as SciPy's `median_filter(mode="nearest")`); `Developer.median` runs it along x, then y, the second pass with
+     * [keepBright]: the larger of the median and the log luminance's own 3 × 3 mean ([own]). Thin dark structures (branches on a sky, the dark between a
+     * screen's letters) take their surroundings' value, thin bright ones (a window's frame on a dark wall, the white between a plate's digits – the
+     * owner, 3 Dec 2026) keep their own; large edges stay. The base follows its edges ([PHONE_PRODUCTS], [PHONE_CROSS]).
      */
     const val PHONE_MEDIAN = HEAD + GRID + """
 layout(binding = 0) uniform sampler2D src;
+layout(binding = 1) uniform sampler2D own;
 layout(r32f, binding = 0) writeonly uniform highp image2D dst;
 uniform int axis;
+uniform int keepBright;
 uniform ivec2 size;
 const int TAPS = 15;
 void main() {
@@ -797,7 +801,14 @@ void main() {
             v[j] = max(a, b);
         }
     }
-    imageStore(dst, p, vec4(v[TAPS / 2]));
+    float median = v[TAPS / 2];
+    if (keepBright != 0) {
+        // Thin bright structures keep their own value (its 3 × 3 mean, against noise): only thin dark ones take their surroundings'
+        float mean = 0.0;
+        for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) mean += texelFetch(own, clamp(p + ivec2(x, y), ivec2(0), size - 1), 0).r;
+        median = max(median, mean / 9.0);
+    }
+    imageStore(dst, p, vec4(median));
 }
 """
 
@@ -1158,7 +1169,7 @@ void main() {
     vec3 out3 = lin * (linearFromSrgb(clamp(texelFetch(curve, p, 0).r, 0.0, 1.0)) / lum);
     imageStore(display, p, vec4(srgb(out3.r), srgb(out3.g), srgb(out3.b), 1.0));
     float level = max(dot(c, LUMA), 1e-5);
-    imageStore(noise, p, vec4(sqrt((noiseS * level + noiseO) / averagedAt(p)) / level));
+    imageStore(noise, p, vec4(sqrt(max(noiseS * level + noiseO, 0.0) / averagedAt(p)) / level));
 }
 """
 

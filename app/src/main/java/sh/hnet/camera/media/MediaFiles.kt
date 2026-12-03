@@ -121,15 +121,17 @@ class MediaFiles(private val context: Context) {
     /**
      * D50: the camera's photo saved by [saveProxy] replaced by the app's own development, already framed and encoded – the same entry, name and address –
      * with its EXIF [tags] (and the place, where known); the thumbnail follows. [Replaced.KEPT]: it couldn't be, the camera's photo stays as it was (or
-     * stays deleted, when it was deleted meanwhile); [Replaced.BROKEN]: neither could be written back (the entry is left empty or cut).
+     * stays deleted, when it was deleted meanwhile); [Replaced.BROKEN]: neither could be written back (the cut entry is removed).
      */
     suspend fun replaceProcessed(proxy: Uri, bytes: ByteArray, tags: Map<String, String>, location: Location?): Replaced = withContext(Dispatchers.IO) {
         // The new file made whole first (its EXIF written into a copy in the cache), then written over the photo, whose bytes are put back if that fails
         var temp: File? = null
         val whole = try {
             temp = File.createTempFile("processed", ".jpg", context.cacheDir).also { it.writeBytes(bytes) }
-            runCatching { ParcelFileDescriptor.open(temp, ParcelFileDescriptor.MODE_READ_WRITE).use { StillCrop.setTags(it, tags, location) } }
+            // Without its EXIF ours would lie on its side (the pixels lie as the sensor does) and lose its time: the camera's photo stays then
+            val tagged = runCatching { ParcelFileDescriptor.open(temp, ParcelFileDescriptor.MODE_READ_WRITE).use { StillCrop.setTags(it, tags, location) } }
                 .onFailure { Log.w(TAG, "EXIF not written: ${it.javaClass.simpleName}") }
+            if (tagged.isFailure) return@withContext Replaced.KEPT
             temp.readBytes()
         } catch (e: Exception) {
             Log.w(TAG, "Photo not prepared: ${e.javaClass.simpleName}")
@@ -138,14 +140,50 @@ class MediaFiles(private val context: Context) {
             temp?.delete()
         }
         val before = runCatching { resolver.openInputStream(proxy)?.use { it.readBytes() } }.getOrNull() ?: return@withContext Replaced.KEPT
-        val written = runCatching { resolver.openOutputStream(proxy, "wt")!!.use { it.write(whole) } }
-        if (written.isFailure) {
-            Log.w(TAG, "Photo not replaced: ${written.exceptionOrNull()?.javaClass?.simpleName}")
-            val restored = runCatching { resolver.openOutputStream(proxy, "wt")!!.use { it.write(before) } }.isSuccess
-            return@withContext if (restored) Replaced.KEPT else Replaced.BROKEN
+        // The camera's photo kept aside while the file is rewritten: a process that dies in between leaves it to [restoreInterrupted], not a cut file
+        val journal = runCatching { journal(proxy, before) }.getOrNull() ?: return@withContext Replaced.KEPT
+        try {
+            val written = runCatching { resolver.openOutputStream(proxy, "wt")!!.use { it.write(whole) } }
+            if (written.isFailure) {
+                Log.w(TAG, "Photo not replaced: ${written.exceptionOrNull()?.javaClass?.simpleName}")
+                val restored = runCatching { resolver.openOutputStream(proxy, "wt")!!.use { it.write(before) } }.isSuccess
+                if (!restored) {
+                    // Neither could be written back: the cut entry goes (ours is then saved as a photo of its own)
+                    runCatching { resolver.delete(proxy, null, null) }
+                    return@withContext Replaced.BROKEN
+                }
+                return@withContext Replaced.KEPT
+            }
+        } finally {
+            journal.forEach { it.delete() }
         }
         refreshThumbnail(proxy, whole)
         Replaced.REPLACED
+    }
+
+    /** The camera's photo [bytes] at [uri] kept aside in the app's files while it is replaced: the photo and a note of its address. */
+    private fun journal(uri: Uri, bytes: ByteArray): List<File> {
+        val dir = File(context.noBackupFilesDir, REPLACING_DIR).apply { mkdirs() }
+        val name = uri.lastPathSegment ?: uri.hashCode().toString()
+        val photo = File(dir, "$name.jpg").apply { writeBytes(bytes) }
+        val address = File(dir, "$name.uri").apply { writeText(uri.toString()) }
+        return listOf(address, photo)
+    }
+
+    /** A replacement cut short by the process' end ([replaceProcessed]): the camera's photo written back when the app starts. */
+    suspend fun restoreInterrupted() = withContext(Dispatchers.IO) {
+        val dir = File(context.noBackupFilesDir, REPLACING_DIR)
+        for (address in dir.listFiles { f -> f.name.endsWith(".uri") }.orEmpty()) {
+            val photo = File(dir, address.name.removeSuffix(".uri") + ".jpg")
+            runCatching {
+                val uri = Uri.parse(address.readText())
+                if (photo.exists()) resolver.openOutputStream(uri, "wt")?.use { it.write(photo.readBytes()) }
+            }.onFailure { Log.w(TAG, "Photo not restored: ${it.javaClass.simpleName}") }
+            address.delete()
+            photo.delete()
+        }
+        // A photo kept aside without its address (the process ended between the two): nothing to restore it to
+        dir.listFiles().orEmpty().forEach { it.delete() }
     }
 
     /** EXIF [tags] written into a saved photo (the tests' note when the development failed and the camera's photo stays). */
@@ -526,6 +564,9 @@ class MediaFiles(private val context: Context) {
         const val SAVED_KEPT = 1000
         const val TAG = "MediaFiles"
         const val CAMERA_DIR = "DCIM/Camera"
+
+        /** The camera's photos kept aside while being replaced by ours (in the app's files, not backed up). */
+        const val REPLACING_DIR = "replacing"
         const val DNG_MIME = "image/x-adobe-dng"
         /** The thumbnail is 52 dp; this covers it at up to 3.7× density. */
         const val THUMBNAIL_PX = 192

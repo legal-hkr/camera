@@ -37,7 +37,10 @@ class CameraApplication : Application() {
     override fun onCreate() {
         super.onCreate()
         // Only when the process starts: no recording of this process can be pending then
-        appScope.launch { media.removeAbandoned() }
+        appScope.launch {
+            media.restoreInterrupted()
+            media.removeAbandoned()
+        }
         appScope.launch { bursts.resume() }
     }
 }

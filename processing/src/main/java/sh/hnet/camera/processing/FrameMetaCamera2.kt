@@ -50,10 +50,11 @@ fun FrameMeta.Companion.from(characteristics: CameraCharacteristics, result: Cap
     // frame of the whole pixel array (optical black included) would need their offsets, not handled
     val array = characteristics.get(CameraCharacteristics.SENSOR_INFO_PRE_CORRECTION_ACTIVE_ARRAY_SIZE) ?: return null
     if (array.width() != width || array.height() != height) return null
-    // The noise of each color channel: they differ by about a percent, their mean stands for all
-    val profile = result.get(CaptureResult.SENSOR_NOISE_PROFILE).orEmpty()
-    val noiseS = if (profile.isEmpty()) 0.0 else profile.sumOf { it.first } / profile.size
-    val noiseO = if (profile.isEmpty()) 0.0 else profile.sumOf { it.second } / profile.size
+    // The noise of each color channel: they differ by about a percent, their mean stands for all. Without it the merge's robustness, its flow's damping
+    // and the denoising would take a noiseless sensor: such a frame isn't described (the camera's own photo then)
+    val profile = result.get(CaptureResult.SENSOR_NOISE_PROFILE)?.takeIf { it.isNotEmpty() } ?: return null
+    val noiseS = profile.sumOf { it.first } / profile.size
+    val noiseO = profile.sumOf { it.second } / profile.size
     return FrameMeta(
         cfa = cfa,
         black = black,

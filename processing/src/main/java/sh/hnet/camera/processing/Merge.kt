@@ -217,18 +217,26 @@ internal class Merge(private val gpu: Gpu, private val frames: List<FrameMeta>, 
 
         private fun blur(gpu: Gpu, src: Texture, sigma: Double): Texture {
             val kernel = Stats.gaussianKernel(sigma)
+            // The shaders' line holds 33 taps (as Developer.gauss checks)
+            require(kernel.size <= 33) { "blur of σ $sigma too wide" }
             val across = gpu.texture(src.width, src.height, GLES30.GL_R32F)
-            gpu.runGroups(Shaders.gaussRows("r32f"), (src.width + 63) / 64, (src.height + 3) / 4, samplers = listOf(src), images = listOf(across)) {
-                ints("size", src.width, src.height)
-                int("taps", kernel.size)
-                floats("kernel", kernel.copyOf(33))
-            }
-            val out = gpu.texture(src.width, src.height, GLES30.GL_R32F)
-            across.use {
-                gpu.runGroups(Shaders.gaussColumns("r32f"), (src.width + 3) / 4, (src.height + 63) / 64, samplers = listOf(it), images = listOf(out)) {
+            val out = across.use {
+                gpu.runGroups(Shaders.gaussRows("r32f"), (src.width + 63) / 64, (src.height + 3) / 4, samplers = listOf(src), images = listOf(it)) {
                     ints("size", src.width, src.height)
                     int("taps", kernel.size)
                     floats("kernel", kernel.copyOf(33))
+                }
+                gpu.texture(src.width, src.height, GLES30.GL_R32F).also { out ->
+                    try {
+                        gpu.runGroups(Shaders.gaussColumns("r32f"), (src.width + 3) / 4, (src.height + 63) / 64, samplers = listOf(it), images = listOf(out)) {
+                            ints("size", src.width, src.height)
+                            int("taps", kernel.size)
+                            floats("kernel", kernel.copyOf(33))
+                        }
+                    } catch (e: Throwable) {
+                        out.close()
+                        throw e
+                    }
                 }
             }
             return out

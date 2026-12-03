@@ -157,11 +157,6 @@ class PhotoProcessor(private val context: Context) {
                 val steps = developed.timesMs.entries.filter { it.value >= 50 }.joinToString(" ") { "${it.key.removeSuffix("Ms")} ${seconds(it.value)}" }
                 note = "own ${into.frames}/${into.capacity}" + (if (developed.fallback) ", reference only" else "") + ", $colors, ${seconds(developed.timesMs.values.sum())} s" +
                     " (wait ${seconds((started - takenAt).toDouble())}; queue ${seconds(((gpuStarted.takeIf { it > 0 } ?: started) - started).toDouble())}; $steps; encode ${seconds(encodeMs)}; total ${seconds((System.currentTimeMillis() - takenAt).toDouble())})"
-                // D48: the pair for learning the camera's look offline; never at the photo's cost
-                developed.pair?.let { pair ->
-                    val name = "PAIR_" + DateTimeFormatter.ofPattern("yyyyMMdd_HHmmssSSS", Locale.ROOT).format(Instant.ofEpochMilli(takenAt).atZone(ZoneId.systemDefault()))
-                    runCatching { PairStore.save(context, pair, name) }.onFailure { Log.w(TAG, "Pair not saved: ${it.javaClass.simpleName}") }
-                }
                 progress(1f)
                 Processed(bytes, size, exif(taken, orientation, takenAt, size) + listOfNotNull(note?.let { ExifInterface.TAG_USER_COMMENT to it }))
             } catch (e: Throwable) {
@@ -296,10 +291,10 @@ class PhotoProcessor(private val context: Context) {
         }
     }
 
-    /** What the camera's own EXIF would say of the photo: the phone, when, the exposure, the lens, the orientation, its size; no flash. */
     /** Milliseconds as seconds with one decimal, for the note. */
     private fun seconds(ms: Double) = String.format(Locale.ROOT, "%.1f", ms / 1000)
 
+    /** What the camera's own EXIF would say of the photo: the phone, when, the exposure, the lens, the orientation, its size; no flash. */
     private fun exif(taken: SeriesTaken, orientation: Int, takenAt: Long, size: PixelSize): Map<String, String> = buildMap {
         val zoned = Instant.ofEpochMilli(takenAt).atZone(ZoneId.systemDefault())
         val time = DateTimeFormatter.ofPattern("yyyy:MM:dd HH:mm:ss", Locale.ROOT).format(zoned)

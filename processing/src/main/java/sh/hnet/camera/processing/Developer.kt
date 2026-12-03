@@ -43,21 +43,10 @@ class Developed(
     var unguided: ByteBuffer? = null
         internal set
 
-    /** What the phone's photo was matched by and on, for learning its look offline (D48); null without the photo. */
-    var pair: PhonePair? = null
-        internal set
-
     /** With the phone's tones and colors but before its detail (8 bits, as [rgba]), when our own development was asked for too. */
     var beforeDetail: ByteBuffer? = null
         internal set
 }
-
-/**
- * D48: one photo's pair for learning the phone's look offline – our linear picture (RGB at the highlights' gain, [width] × [height], a sixteenth of the
- * picture's size) and the phone's photo on the same grid (sRGB 0..1, [inside] where it covers ours), with what the development fitted to it and the
- * scene's numbers ([numbers]: names to values or lists of values).
- */
-class PhonePair(val width: Int, val height: Int, val linear: FloatArray, val photo: FloatArray, val inside: BooleanArray, val numbers: Map<String, Any>)
 
 /**
  * An Ultra HDR gain map (ISO 21496-1 / Android's `Gainmap`): [values] one byte per pixel, [width] × [height] (a quarter of the picture), encoded as
@@ -106,16 +95,27 @@ class Developer(private val cache: File? = null) : AutoCloseable {
     /** The GPU's name, for reports. */
     val renderer: String get() = executor.submit(Callable { gpu.renderer }).get()
 
+    /** The GPU's largest texture side (asked once). */
+    private val maxTextureSize: Int by lazy { executor.submit(Callable { gpu.maxTextureSize }).get() }
+
     /**
      * A series of up to [count] frames of [width] × [height] (one is developed alone, more are merged), its frames added as they come. Close it if it is
      * never developed.
      */
     fun series(count: Int, width: Int, height: Int): Series {
         require(count in 1..8) { "1 to 8 frames" }
+        // The merge stacks the frames' quads (and the robustness of all but one) in one texture: on a GPU whose textures can't be that tall the series
+        // holds as many frames as fit (the rest are refused by [Series.add])
+        val fits = count.coerceAtMost((maxTextureSize / maxOf(height / 2, 1)).coerceAtLeast(1))
         // Its pyramids built as the frames come only when nothing else waits or develops: a queued series would hold them (130 MB) until its turn,
         // and the GPU's time goes to the development then
         val alone = waiting.getAndIncrement() == 0
-        return Series(count, width, height, pyramidsNow = alone && count > 1)
+        return try {
+            Series(fits, width, height, pyramidsNow = alone && fits > 1)
+        } catch (e: Throwable) {
+            waiting.decrementAndGet()
+            throw e
+        }
     }
 
     /** Series made and not yet developed or closed (each counted once). */
@@ -154,6 +154,8 @@ class Developer(private val cache: File? = null) : AutoCloseable {
         fun add(samples: ByteBuffer, rowStride: Int, meta: FrameMeta): Boolean {
             val layer = synchronized(metas) { if (metas.size >= capacity || raws.closed) return false else metas.size }
             require(rowStride >= width * 2 && rowStride % 2 == 0) { "row stride $rowStride" }
+            // The upload reads the whole frame from the buffer: one too short would read past its end (a crash no catch can stop)
+            require(samples.capacity() >= rowStride.toLong() * (height - 1) + width * 2) { "samples ${samples.capacity()} for $width × $height" }
             onUploader {
                 // An error left by an earlier step of this context isn't this frame's (cleared, not blamed on it)
                 uploads.error()
@@ -328,14 +330,11 @@ private class Pass(
 ) {
     private val times = LinkedHashMap<String, Double>()
 
-    /** How long the photo's side of the detail's fit took on its own thread (D49, for the pair). */
+    /** How long the photo's side of the detail's fit took on its own thread (D49; put in the stats once awaited). */
     @Volatile
     private var detailPhotoMs = 0.0
-    private var beforeDetail: ByteBuffer? = null
 
-    /** The phone's colors' and detail's fits, kept for the pair (D48). */
-    private var colorFit: Guided.Fit? = null
-    private var detailTables: FloatArray? = null
+    private var beforeDetail: ByteBuffer? = null
     private val stats = LinkedHashMap<String, Double>()
 
     /** The frame whose metadata the development takes: the series' reference once it is known. */
@@ -359,6 +358,16 @@ private class Pass(
     }
 
     fun run(): Developed {
+        // Every allocation counts for the peak, not only those just before a mark
+        gpu.onAllocate = ::trackPeak
+        try {
+            return develop()
+        } finally {
+            gpu.onAllocate = null
+        }
+    }
+
+    private fun develop(): Developed {
         // A series aligned (the reference's flows to every other frame) and merged by Wronski's kernels straight to RGB, a single frame demosaiced
         val aligned = if (frames == 1) null else timed("alignMs") { Merge(gpu, series, width, height, ::mark).run(raws, pyramids) { reference = it } }
         val (rgbFull, cells, neutral) = try {
@@ -404,7 +413,7 @@ private class Pass(
         }
         // The phone's curve can be done without too: when it fails, our own tone mapping and nothing else of the phone's
         val phoneTones = phone?.let { p -> timed("curveMs") { extra { phoneCurve(rgb, short, p.curve) } } }
-        val tonedBy = phone?.takeIf { phoneTones != null }
+        val tonedBy = phone?.takeIf { phoneTones != null }?.also { startDetailPhoto(it, rgb.width, rgb.height) }
         val curve = phoneTones ?: run {
             val fused = timed("fusionMs") { fuse(rgb, short, ratio) }
             timed("curveMs") { fused.use { curve(it, blackPercentile) } }
@@ -431,7 +440,6 @@ private class Pass(
             it.guided = tonedBy != null
             it.unguided = unguided
             it.beforeDetail = beforeDetail
-            it.pair = tonedBy?.let { phone -> pair(phone, neutral) }
         }
     }
 
@@ -470,6 +478,8 @@ private class Pass(
                 trackPeak()
                 try {
                     gpu.compile(Shaders.WRONSKI_ACCUMULATE)
+                    // Out of memory at the merge's peak shows only as the GL's error: failed here, the frames are still there for the reference alone
+                    gpu.error().takeIf { it != GLES30.GL_NO_ERROR }?.let { error("GL 0x${Integer.toHexString(it)} before the gathering") }
                 } catch (e: Throwable) {
                     prepared.close()
                     throw e
@@ -514,57 +524,9 @@ private class Pass(
     }
 
     /** The phone's photo placed on ours ([placement]), sampled on the small copy's grid ([small]), and the tone curve fitted to it. */
-    private class Phone(
-        val placement: Guided.Placement,
-        val small: Guided.Sampled,
-        val linear: FloatArray,
-        val curve: Guided.Curve,
-        val gain: Guided.Curve?,
-        /** The photo's side of the detail's fit, prepared on another thread meanwhile (D49). */
-        val detailPhoto: CompletableFuture<Guided.DetailPhoto>,
-    )
-
-    /**
-     * D48: the photo's pair – our linear small copy and the phone's photo on it, both halved again (2 × 2 means; a cell inside only when all four are),
-     * with every fit and the scene's numbers.
-     */
-    private fun pair(phone: Phone, neutral: DoubleArray): PhonePair {
-        val sw = phone.small.width
-        val sh = phone.small.height
-        val w = sw / 2
-        val h = sh / 2
-        val linear = FloatArray(w * h * 3)
-        val photo = FloatArray(w * h * 3)
-        val inside = BooleanArray(w * h)
-        for (y in 0 until h) for (x in 0 until w) {
-            val i = y * w + x
-            var all = true
-            for (b in 0..1) for (a in 0..1) {
-                val j = (y * 2 + b) * sw + x * 2 + a
-                if (!phone.small.inside[j]) all = false
-                for (c in 0 until 3) {
-                    linear[i * 3 + c] += phone.linear[j * 3 + c] / 4
-                    photo[i * 3 + c] += phone.small.rgb[j * 3 + c] / 4
-                }
-            }
-            inside[i] = all
-        }
-        val numbers = LinkedHashMap<String, Any>()
-        numbers["iso"] = meta.iso
-        numbers["exposureNs"] = meta.exposureNs
-        numbers["neutral"] = neutral.toList()
-        numbers["noise"] = listOf(meta.noiseS, meta.noiseO)
-        numbers["frames"] = frames
-        numbers["stats"] = LinkedHashMap(stats)
-        numbers["curve"] = mapOf("x" to phone.curve.x.toList(), "y" to phone.curve.y.toList(), "lowSlope" to phone.curve.lowSlope, "highSlope" to phone.curve.highSlope)
-        phone.gain?.let { numbers["gain"] = mapOf("x" to it.x.toList(), "y" to it.y.toList()) }
-        colorFit?.let { numbers["colors"] = mapOf("lut" to it.lut.toList(), "light" to it.light.toList(), "gy" to it.gy, "gx" to it.gx) }
-        detailTables?.let { numbers["detail"] = it.toList() }
-        // D49: where the time went, step by step and inside the steps
-        numbers["timesMs"] = LinkedHashMap(times)
-        numbers["detailPhotoMs"] = detailPhotoMs
-        numbers["profileMs"] = LinkedHashMap(profile)
-        return PhonePair(w, h, linear, photo, inside, numbers)
+    private class Phone(val placement: Guided.Placement, val small: Guided.Sampled, val curve: Guided.Curve, val gain: Guided.Curve?) {
+        /** The photo's side of the detail's fit, prepared on another thread while the GPU tones and finishes ours (D49), once its tones took. */
+        var detailPhoto: CompletableFuture<Guided.DetailPhoto>? = null
     }
 
     /**
@@ -587,14 +549,19 @@ private class Pass(
         // D46: the gain map's curve from the photo's own map, where it has one
         val gain = placement.gain(sw, sh)?.let { Guided.fitGain(linear, it, look.gainMaxStops) }
         gain?.let { stats["gainKnots"] = it.x.size.toDouble() }
-        // D49: the photo's L* on the detail's half-size grid and its octaves' amplitudes don't depend on our picture – prepared while the GPU tones
-        // and finishes it (the grid as [downMean] makes our copy)
+        return Phone(placement, sampled, curve, gain)
+    }
+
+    /**
+     * D49: the photo's L* on the detail's half-size grid ([width] × [height] of the picture halved, as [downMean] makes our copy) and its octaves'
+     * amplitudes don't depend on our picture – prepared on another thread while the GPU tones and finishes it.
+     */
+    private fun startDetailPhoto(phone: Phone, width: Int, height: Int) {
         val fit = 1 shl Guided.FIT_SHIFT
-        val detailPhoto = CompletableFuture.supplyAsync {
+        phone.detailPhoto = CompletableFuture.supplyAsync {
             val start = System.nanoTime()
-            Guided.detailPhoto(placement.lightness(rgb.width / fit, rgb.height / fit)).also { detailPhotoMs = (System.nanoTime() - start) / 1e6 }
+            Guided.detailPhoto(phone.placement.lightness(width / fit, height / fit)).also { detailPhotoMs = (System.nanoTime() - start) / 1e6 }
         }
-        return Phone(placement, sampled, linear, curve, gain, detailPhoto)
     }
 
     /**
@@ -613,15 +580,16 @@ private class Pass(
         }
 
     /**
-     * D53: the log luminance's median over 15 pixels along x, then y ([Shaders.PHONE_MEDIAN]), the tone curve base's guide. [logs] stays
-     * its caller's.
+     * D53: the log luminance's median over 15 pixels along x, then y, at least the luminance's own 3 × 3 mean ([Shaders.PHONE_MEDIAN]), the tone
+     * curve base's guide. [logs] stays its caller's.
      */
     private fun median(logs: Texture): Texture {
         var at = logs
         for (axis in 0..1) {
             val next = gpu.texture(at.width, at.height, GLES30.GL_R32F)
-            gpu.run(Shaders.PHONE_MEDIAN, at.width, at.height, samplers = listOf(at), images = listOf(next)) {
+            gpu.run(Shaders.PHONE_MEDIAN, at.width, at.height, samplers = listOf(at, logs), images = listOf(next)) {
                 int("axis", axis)
+                int("keepBright", axis)
                 ints("size", at.width, at.height)
             }
             if (at !== logs) at.close()
@@ -752,7 +720,6 @@ private class Pass(
         val sw = small.width
         val sh = small.height
         val fit = Guided.fitColor(small.use { gpu.read(it, 3) }, phone.small, sw, sh)
-        colorFit = fit
         mark("guide: colors")
         val lutTexture = gpu.texture(Guided.LUT * Guided.LUT, Guided.LUT, GLES30.GL_RGBA32F).also { t ->
             val data = ByteBuffer.allocateDirect(fit.lut.size / 3 * 16).order(ByteOrder.nativeOrder()).asFloatBuffer()
@@ -823,15 +790,15 @@ private class Pass(
             // D49: how long the photo's side kept us waiting and how long our side took (CPU only; the GPU works meanwhile)
             val waitStart = System.nanoTime()
             val detailPhoto = try {
-                phone.detailPhoto.get()
+                checkNotNull(phone.detailPhoto) { "detail not started" }.get()
             } catch (e: ExecutionException) {
                 throw e.cause ?: e
             }
             val fitStart = System.nanoTime()
             stats["detailWaitMs"] = (fitStart - waitStart) / 1e6
+            stats["detailPhotoMs"] = detailPhotoMs
             val tables = Guided.fitDetail(ours, detailPhoto)
             stats["detailFitMs"] = (System.nanoTime() - fitStart) / 1e6
-            detailTables = tables
             val cells = Guided.L_CENTERS.size * Guided.A_CENTERS.size
             // Each octave's mean gain and the smallest (below 1: less detail than ours), for the report
             for (j in 0 until Guided.LEVELS) stats["detailGain$j"] = tables.copyOfRange(j * cells, (j + 1) * cells).average()
