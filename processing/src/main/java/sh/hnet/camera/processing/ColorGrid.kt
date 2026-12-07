@@ -18,9 +18,9 @@ import kotlin.math.sqrt
  * (a clock's colors came out dull). A grid steered by lightness alone once took a red book's transform from its surroundings: a hue dimension (6
  * sectors and a near-gray bin, soft by angle and chroma) keeps colors of one lightness in one place apart.
  *
- * Robust to misplacing and motion: each sample weighs by how surely the two pictures show the same structure, nothing from clipped places, little on
- * strong edges, Cauchy-reweighted twice; each cell shrinks toward no change by how few samples it has and is smoothed with its neighbors by their
- * samples; the correction applied is capped and fades toward the photo's frame edge.
+ * Robust to misplacing and motion: each sample weighs by how surely the two pictures show the same structure (in either of them), nothing from
+ * clipped places, little on strong edges, Cauchy-reweighted twice; each cell shrinks toward no change by how few samples it has, is smoothed with its
+ * neighbors by their samples, and trusts the result by its own samples; the correction applied is capped and fades toward the photo's frame edge.
  *
  * The prototype's `colorgrid.py`. Oklab: Björn Ottosson (2020), public domain / MIT.
  */
@@ -32,6 +32,11 @@ internal object ColorGrid {
     const val CAP = 0.08f
     private const val PRIOR = 40.0
     private const val SMOOTH = 1.0
+    /**
+     * A cell trusts its correction by its own samples, own / (own + this): one with none (a passer-by right before the lens, whose places disagree with
+     * the phone's pavement) stays as it is instead of taking its neighbors' (which lightened him toward the pavement as a cell-shaped patch).
+     */
+    private const val OWN_TRUST = 20.0
     private const val CAUCHY = 0.03
     private const val ITERATIONS = 2
     private const val EDGE = 0.04
@@ -142,7 +147,7 @@ internal object ColorGrid {
             val s = parts[0]
             for (b in 1 until bands) for (j in s.indices) s[j] += parts[b][j]
             // Neighbors' statistics, weighted by their samples (a cell with plenty keeps its own)
-            val n = DoubleArray(cells) { s[it * 22 + 9] }
+            val n = DoubleArray(cells) { s[it * 22 + 9] }  // the cells' own samples, before the smoothing
             val blurred = blurCells(s, gy, gx, L_BINS * BINS * 22)
             for (c in 0 until cells) {
                 val own = n[c] / (n[c] + PRIOR)
@@ -171,7 +176,11 @@ internal object ColorGrid {
                     for (q in 0 until 3) r[p][q] = s[o + 10 + p * 3 + q] + scale * xtx[p][q]
                 }
                 val solved = solve(m, r)
-                for (p in 0 until 4) for (q in 0 until 3) next[c * 12 + p * 3 + q] = solved?.get(p)?.get(q) ?: identity[p * 3 + q]
+                val trust = if (OWN_TRUST > 0) n[c] / (n[c] + OWN_TRUST) else 1.0
+                for (p in 0 until 4) for (q in 0 until 3) {
+                    val id = identity[p * 3 + q]
+                    next[c * 12 + p * 3 + q] = id + trust * ((solved?.get(p)?.get(q) ?: id) - id)
+                }
             }
             a = next
         }

@@ -645,12 +645,13 @@ internal object Guided {
 
     /**
      * The color grid ([ColorGrid.fit]) from our colored picture's quarter-size copy [ours] (RGB [w] × [h]) to the photo [photo] sampled on the same
-     * grid: inside the photo's frame shrunk by 4 cells (the prototype's 9 × 9 erosion), weighed by the structure's agreement whatever the lightness.
+     * grid: inside the photo's frame shrunk by 4 cells (the prototype's 9 × 9 erosion), weighed by the structure's agreement whatever the lightness, with
+     * structure in either picture counting.
      */
     fun fitColorGrid(ours: FloatArray, photo: Sampled, w: Int, h: Int): ColorGrid.Grid {
         val inside = erode(photo.inside, w, h, 4)
         val valid = FloatArray(w * h) { if (inside[it]) 1f else 0f }
-        val same = agreement(ours, photo.rgb, valid, w, h, lightness = false)
+        val same = agreement(ours, photo.rgb, valid, w, h, lightness = false, either = true)
         return ColorGrid.fit(ours, photo.rgb, FloatArray(w * h) { valid[it] * same[it] }, w, h)
     }
 
@@ -855,7 +856,7 @@ internal object Guided {
      * The prototype's `agreement`: the local structure correlated (flat places count as agreeing), and with [lightness] the lightness close too once the
      * whole picture's lightness is matched.
      */
-    private fun agreement(ours: FloatArray, phone: FloatArray, valid: FloatArray, w: Int, h: Int, lightness: Boolean): FloatArray {
+    private fun agreement(ours: FloatArray, phone: FloatArray, valid: FloatArray, w: Int, h: Int, lightness: Boolean, either: Boolean = false): FloatArray {
         val n = w * h
         val lo = FloatArray(n) { luma(ours, it).toFloat() }
         val lp = FloatArray(n) { luma(phone, it).toFloat() }
@@ -883,7 +884,9 @@ internal object Guided {
             val co = moo[i] - mo[i] * mo[i]
             val cp = mpp[i] - mp[i] * mp[i]
             val ncc = (mop[i] - mo[i] * mp[i]) / sqrt(max(co * cp, 1e-8f))
-            val structured = ((sqrt(max(min(co, cp), 0f)) - 0.01f) / 0.02f).coerceIn(0f, 1f)
+            // [either] (the color grid): structure in either picture counts – a flat blur in ours (someone passing right before the lens) over the
+            // phone's textured pavement isn't the same thing; the color table and the light keep the flat-is-agreeing rule
+            val structured = ((sqrt(max(if (either) max(co, cp) else min(co, cp), 0f)) - 0.01f) / 0.02f).coerceIn(0f, 1f)
             val same = 1 - structured * (1 - ((ncc - 0.3f) / 0.4f).coerceIn(0f, 1f))
             if (lightness) {
                 val d = (mo[i] - mp[i]) / 0.12f
