@@ -1297,13 +1297,12 @@ void main() {
 
     /**
      * The color's guided filter inputs at half size, from the display picture's 2 × 2 means: A = (I, I², R, G), B = (B, I·R, I·G, I·B), I the luma (at
-     * least 1e-4); also the half-size picture's own ratios.
+     * least 1e-4).
      */
     const val CHROMA_INPUT = HEAD + GRID + """
 layout(binding = 0) uniform sampler2D display;
 layout(rgba32f, binding = 0) writeonly uniform highp image2D outA;
 layout(rgba32f, binding = 1) writeonly uniform highp image2D outB;
-layout(rgba32f, binding = 2) writeonly uniform highp image2D ratios;
 uniform ivec2 size;
 void main() {
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
@@ -1313,6 +1312,20 @@ void main() {
     float i = max(dot(c, LUMA), 1e-4);
     imageStore(outA, p, vec4(i, i * i, c.r, c.g));
     imageStore(outB, p, vec4(c.b, i * c.r, i * c.g, i * c.b));
+}
+"""
+
+    /** The half-size picture's own ratios (the display picture's 2 × 2 means over their luma, at least 1e-4), written just before [CHROMA_MIX] reads them. */
+    const val CHROMA_RATIOS = HEAD + GRID + """
+layout(binding = 0) uniform sampler2D display;
+layout(rgba32f, binding = 0) writeonly uniform highp image2D ratios;
+uniform ivec2 size;
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= size.x || p.y >= size.y) return;
+    vec3 c = (texelFetch(display, p * 2, 0).rgb + texelFetch(display, p * 2 + ivec2(1, 0), 0).rgb
+        + texelFetch(display, p * 2 + ivec2(0, 1), 0).rgb + texelFetch(display, p * 2 + ivec2(1, 1), 0).rgb) * 0.25;
+    float i = max(dot(c, LUMA), 1e-4);
     imageStore(ratios, p, vec4(c / i, 0.0));
 }
 """
@@ -1340,26 +1353,50 @@ void main() {
 }
 """
 
-    /**
-     * The color at half size: the wide one (each channel's guided output over the luma's, the box means of a and b at the luma) and the local one (the
-     * half-size pixel's own ratios through a 5 × 5 bilateral filter, OpenCV's: color distance the sum of absolute differences, a round window); where
-     * they differ by more than [keep] × the noise, the local color comes back.
-     */
-    const val CHROMA_MIX = HEAD + GRID + """
+    /** A color at half size from its guided filter's boxed coefficients: each channel's guided output over the luma's (the means of a and b at the luma). */
+    const val CHROMA_WIDE = HEAD + GRID + """
 layout(binding = 0) uniform sampler2D coefficientsA;
 layout(binding = 1) uniform sampler2D coefficientsB;
 layout(binding = 2) uniform sampler2D inputA;
-layout(binding = 3) uniform sampler2D ratios;
-layout(rgba32f, binding = 0) writeonly uniform highp image2D wideOut;
-layout(rgba32f, binding = 1) writeonly uniform highp image2D localOut;
-layout(r32f, binding = 2) writeonly uniform highp image2D apartOut;
+layout(rgba32f, binding = 0) writeonly uniform highp image2D dst;
 uniform ivec2 size;
 void main() {
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
     if (p.x >= size.x || p.y >= size.y) return;
     float i = texelFetch(inputA, p, 0).x;
     vec4 q = texelFetch(coefficientsA, p, 0) * i + texelFetch(coefficientsB, p, 0);
-    vec3 wide = q.yzw / max(q.x, 1e-4);
+    imageStore(dst, p, vec4(q.yzw / max(q.x, 1e-4), 0.0));
+}
+"""
+
+    /** How far apart two half-size colors are: their channels' largest difference. */
+    const val CHROMA_APART = HEAD + GRID + """
+layout(binding = 0) uniform sampler2D first;
+layout(binding = 1) uniform sampler2D second;
+layout(r32f, binding = 0) writeonly uniform highp image2D dst;
+uniform ivec2 size;
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= size.x || p.y >= size.y) return;
+    vec3 d = abs(texelFetch(first, p, 0).rgb - texelFetch(second, p, 0).rgb);
+    imageStore(dst, p, vec4(max(max(d.r, d.g), d.b)));
+}
+"""
+
+    /**
+     * The local color at half size (the half-size pixel's own ratios through a 5 × 5 bilateral filter, OpenCV's: color distance the sum of absolute
+     * differences, a round window) and how far it is from the [wide] one.
+     */
+    const val CHROMA_MIX = HEAD + GRID + """
+layout(binding = 0) uniform sampler2D wide;
+layout(binding = 1) uniform sampler2D ratios;
+layout(rgba32f, binding = 0) writeonly uniform highp image2D localOut;
+layout(r32f, binding = 1) writeonly uniform highp image2D apartOut;
+uniform ivec2 size;
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= size.x || p.y >= size.y) return;
+    vec3 w = texelFetch(wide, p, 0).rgb;
     vec3 here = texelFetch(ratios, p, 0).rgb;
     vec3 sum = vec3(0.0);
     float total = 0.0;
@@ -1368,18 +1405,20 @@ void main() {
         vec3 there = texelFetch(ratios, ivec2(mirror(p.x + dx, size.x), mirror(p.y + dy, size.y)), 0).rgb;
         vec3 diff = abs(there - here);
         float dist = diff.r + diff.g + diff.b;
-        float w = exp(-float(dx * dx + dy * dy) / (2.0 * 1.5 * 1.5)) * exp(-dist * dist / (2.0 * 0.1 * 0.1));
-        sum += w * there;
-        total += w;
+        float wt = exp(-float(dx * dx + dy * dy) / (2.0 * 1.5 * 1.5)) * exp(-dist * dist / (2.0 * 0.1 * 0.1));
+        sum += wt * there;
+        total += wt;
     }
     vec3 local = sum / total;
-    imageStore(wideOut, p, vec4(wide, 0.0));
     imageStore(localOut, p, vec4(local, 0.0));
-    imageStore(apartOut, p, vec4(max(max(abs(local.r - wide.r), abs(local.g - wide.g)), abs(local.b - wide.b))));
+    imageStore(apartOut, p, vec4(max(max(abs(local.r - w.r), abs(local.g - w.g)), abs(local.b - w.b))));
 }
 """
 
-    /** The half-size color: wide, or local where the two are further apart than [keep] × the noise (fully at twice that). */
+    /**
+     * The half-size color: [wide], or [local] where the two are further apart than [keep] × the noise (fully at twice that); the noise divided by
+     * [share] and at least [least] / [keep] (the middle level: an average of a few pixels carries less noise, and a slight tint stays out).
+     */
     const val CHROMA_KEEP = HEAD + GRID + """
 layout(binding = 0) uniform sampler2D wide;
 layout(binding = 1) uniform sampler2D local;
@@ -1387,12 +1426,15 @@ layout(binding = 2) uniform sampler2D apart;
 layout(binding = 3) uniform sampler2D noise;
 layout(rgba32f, binding = 0) writeonly uniform highp image2D dst;
 uniform float keep;
+uniform float share;
+uniform float least;
 uniform ivec2 size;
 void main() {
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
     if (p.x >= size.x || p.y >= size.y) return;
     float sigma = (texelFetch(noise, p * 2, 0).r + texelFetch(noise, p * 2 + ivec2(1, 0), 0).r + texelFetch(noise, p * 2 + ivec2(0, 1), 0).r
         + texelFetch(noise, p * 2 + ivec2(1, 1), 0).r) * 0.25;
+    sigma = max(sigma / share, keep > 0.0 ? least / keep : 0.0);
     float k = clamp((texelFetch(apart, p, 0).r - keep * sigma) / (keep * sigma + 1e-4), 0.0, 1.0);
     vec3 w = texelFetch(wide, p, 0).rgb;
     imageStore(dst, p, vec4(w + k * (texelFetch(local, p, 0).rgb - w), 0.0));

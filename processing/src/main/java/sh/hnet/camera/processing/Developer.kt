@@ -316,6 +316,16 @@ private const val FLAT_LOW_DEVIATIONS = 2f
 private const val FLAT_HIGH_DEVIATIONS = 4f
 
 /**
+ * The finishing's middle color level: the color averaged edge-aware over this many half-size pixels, against the wide one at the pixel's noise divided
+ * by [CHROMA_MIDDLE_SHARE] (the averaging, conservatively: the merged and demosaiced noise isn't independent) times [CHROMA_MIDDLE_DEVIATIONS], and at
+ * least [CHROMA_MIDDLE_LEAST] apart (a bright lamp's globe, its noise tiny, turned bluish from a slight tint the wide color had hidden).
+ */
+private const val CHROMA_MIDDLE_RADIUS = 4
+private const val CHROMA_MIDDLE_DEVIATIONS = 3f
+private const val CHROMA_MIDDLE_SHARE = 5f
+private const val CHROMA_MIDDLE_LEAST = 0.05f
+
+/**
  * [Shaders.FINISH] keeps a pixel's own color (each channel's ratio to the luma) where it differs from the half-size one by more than this plus
  * [OWN_COLOR_BY_NOISE] times its noise, fully [OWN_COLOR_SPAN] further: a neon's red beside its white core took the core's white at its own low luma.
  */
@@ -1463,39 +1473,59 @@ private class Pass(
         val hh = h / 2
         val inputA = gpu.texture(hw, hh, GLES30.GL_RGBA32F)
         val inputB = gpu.texture(hw, hh, GLES30.GL_RGBA32F)
-        val ratios = gpu.texture(hw, hh, GLES30.GL_RGBA32F)
-        gpu.run(Shaders.CHROMA_INPUT, hw, hh, samplers = listOf(display), images = listOf(inputA, inputB, ratios)) { ints("size", hw, hh) }
-        mark("finish: color boxes")
-        val meanA = box(inputA, look.chromaRadius, GLES30.GL_RGBA32F)
-        val meanB = inputB.use { box(it, look.chromaRadius, GLES30.GL_RGBA32F) }
-        val coefficientsA = gpu.texture(hw, hh, GLES30.GL_RGBA32F)
-        val coefficientsB = gpu.texture(hw, hh, GLES30.GL_RGBA32F)
-        meanA.use { a ->
-            meanB.use { b ->
-                gpu.run(Shaders.CHROMA_COEFFICIENTS, hw, hh, samplers = listOf(a, b), images = listOf(coefficientsA, coefficientsB)) {
-                    float("eps", look.chromaEdge * look.chromaEdge)
-                    ints("size", hw, hh)
+        gpu.run(Shaders.CHROMA_INPUT, hw, hh, samplers = listOf(display), images = listOf(inputA, inputB)) { ints("size", hw, hh) }
+        // A guided filter of the color by the luma over [radius] half-size pixels, from the inputs' boxes: the color it gives at each pixel
+        fun guidedColor(radius: Int, closeB: Boolean): Texture {
+            val meanA = box(inputA, radius, GLES30.GL_RGBA32F)
+            val meanB = if (closeB) inputB.use { box(it, radius, GLES30.GL_RGBA32F) } else box(inputB, radius, GLES30.GL_RGBA32F)
+            val coefficientsA = gpu.texture(hw, hh, GLES30.GL_RGBA32F)
+            val coefficientsB = gpu.texture(hw, hh, GLES30.GL_RGBA32F)
+            meanA.use { a ->
+                meanB.use { b ->
+                    gpu.run(Shaders.CHROMA_COEFFICIENTS, hw, hh, samplers = listOf(a, b), images = listOf(coefficientsA, coefficientsB)) {
+                        float("eps", look.chromaEdge * look.chromaEdge)
+                        ints("size", hw, hh)
+                    }
                 }
             }
+            val boxedA = coefficientsA.use { box(it, radius, GLES30.GL_RGBA32F) }
+            val boxedB = coefficientsB.use { box(it, radius, GLES30.GL_RGBA32F) }
+            val color = gpu.texture(hw, hh, GLES30.GL_RGBA32F)
+            boxedA.use { a -> boxedB.use { b -> gpu.run(Shaders.CHROMA_WIDE, hw, hh, samplers = listOf(a, b, inputA), images = listOf(color)) { ints("size", hw, hh) } } }
+            return color
         }
-        val boxedA = coefficientsA.use { box(it, look.chromaRadius, GLES30.GL_RGBA32F) }
-        val boxedB = coefficientsB.use { box(it, look.chromaRadius, GLES30.GL_RGBA32F) }
-        mark("finish: color mix")
+        mark("finish: color boxes")
+        // The middle level first (the inputs are still needed for the wide one): a knit's pattern of 8–32 px differs from the wide color by less than a
+        // single pixel's noise, which took it with the noise
+        val middle = guidedColor(CHROMA_MIDDLE_RADIUS, closeB = false)
+        val wideOnly = guidedColor(look.chromaRadius, closeB = true)
+        inputA.close()
+        mark("finish: blurs")
+        val noise2 = gauss(noise, 2.0)
+        mark("finish: color middle")
+        val middleApart = gpu.texture(hw, hh, GLES30.GL_R32F)
+        gpu.run(Shaders.CHROMA_APART, hw, hh, samplers = listOf(middle, wideOnly), images = listOf(middleApart)) { ints("size", hw, hh) }
         val wide = gpu.texture(hw, hh, GLES30.GL_RGBA32F)
-        val local = gpu.texture(hw, hh, GLES30.GL_RGBA32F)
-        val apart = gpu.texture(hw, hh, GLES30.GL_R32F)
-        boxedA.use { a ->
-            boxedB.use { b ->
-                inputA.use { i ->
-                    ratios.use { r ->
-                        gpu.run(Shaders.CHROMA_MIX, hw, hh, samplers = listOf(a, b, i, r), images = listOf(wide, local, apart)) { ints("size", hw, hh) }
+        middleApart.use { gauss(it, 1.0) }.use { ap ->
+            wideOnly.use { wd ->
+                middle.use { md ->
+                    gpu.run(Shaders.CHROMA_KEEP, hw, hh, samplers = listOf(wd, md, ap, noise2), images = listOf(wide)) {
+                        float("keep", CHROMA_MIDDLE_DEVIATIONS)
+                        float("share", CHROMA_MIDDLE_SHARE)
+                        float("least", CHROMA_MIDDLE_LEAST)
+                        ints("size", hw, hh)
                     }
                 }
             }
         }
-        mark("finish: blurs")
+        mark("finish: color mix")
+        // The pixels' own ratios only now (the filters' inputs are gone): one half-size picture less at the color boxes' peak
+        val ratios = gpu.texture(hw, hh, GLES30.GL_RGBA32F)
+        gpu.run(Shaders.CHROMA_RATIOS, hw, hh, samplers = listOf(display), images = listOf(ratios)) { ints("size", hw, hh) }
+        val local = gpu.texture(hw, hh, GLES30.GL_RGBA32F)
+        val apart = gpu.texture(hw, hh, GLES30.GL_R32F)
+        ratios.use { r -> gpu.run(Shaders.CHROMA_MIX, hw, hh, samplers = listOf(wide, r), images = listOf(local, apart)) { ints("size", hw, hh) } }
         val apartBlurred = apart.use { gauss(it, 1.0) }
-        val noise2 = gauss(noise, 2.0)
         mark("finish: color keep")
         val ratioHalf = gpu.texture(hw, hh, GLES30.GL_RGBA32F)
         wide.use { wd ->
@@ -1504,6 +1534,8 @@ private class Pass(
                     noise2.use { n2 ->
                         gpu.run(Shaders.CHROMA_KEEP, hw, hh, samplers = listOf(wd, lc, ap, n2), images = listOf(ratioHalf)) {
                             float("keep", look.chromaKeep)
+                            float("share", 1f)
+                            float("least", 0f)
                             ints("size", hw, hh)
                         }
                     }
