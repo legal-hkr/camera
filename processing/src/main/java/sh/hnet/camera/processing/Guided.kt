@@ -644,6 +644,17 @@ internal object Guided {
     }
 
     /**
+     * The color grid ([ColorGrid.fit]) from our colored picture's quarter-size copy [ours] (RGB [w] × [h]) to the photo [photo] sampled on the same
+     * grid: inside the photo's frame shrunk by 4 cells (the prototype's 9 × 9 erosion), weighed by the structure's agreement whatever the lightness.
+     */
+    fun fitColorGrid(ours: FloatArray, photo: Sampled, w: Int, h: Int): ColorGrid.Grid {
+        val inside = erode(photo.inside, w, h, 4)
+        val valid = FloatArray(w * h) { if (inside[it]) 1f else 0f }
+        val same = agreement(ours, photo.rgb, valid, w, h, lightness = false)
+        return ColorGrid.fit(ours, photo.rgb, FloatArray(w * h) { valid[it] * same[it] }, w, h)
+    }
+
+    /**
      * The detail's tables ([LEVELS] × [L_CENTERS] × [A_CENTERS], row by row): for each octave of the lightness the photo's local amplitude over ours (the
      * median of their log ratio), by the place's lightness and our amplitude, 0.8–1.8; fitted on half-size copies – [ours] the L* of our picture after
      * the colors and the light ([w] × [h]), [photo] the photo's L* on the same grid ([Placement.lightness]) – the finest octave taking the finest

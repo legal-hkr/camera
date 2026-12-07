@@ -647,8 +647,14 @@ private class Pass(
 
     /** The phone's photo placed on ours ([placement]), sampled on the small copy's grid ([small]), and the tone curve fitted to it. */
     private class Phone(val placement: Guided.Placement, val small: Guided.Sampled, val curve: Guided.Curve, val gain: Guided.Curve?) {
+        /** The color fit, once made: its fade toward the photo's frame edge weighs the color grid too. */
+        var colorFit: Guided.Fit? = null
+
         /** The photo's side of the detail's fit, prepared on another thread while the GPU tones and finishes ours (D49), once its tones took. */
         var detailPhoto: CompletableFuture<Guided.DetailPhoto>? = null
+
+        /** The photo sampled on the color grid's quarter-size grid, also prepared on another thread meanwhile. */
+        var gridPhoto: CompletableFuture<Guided.Sampled>? = null
     }
 
     /**
@@ -700,6 +706,7 @@ private class Pass(
             val start = System.nanoTime()
             Guided.detailPhoto(phone.placement.lightness(width / fit, height / fit)).also { detailPhotoMs = (System.nanoTime() - start) / 1e6 }
         }
+        phone.gridPhoto = CompletableFuture.supplyAsync { phone.placement.sample(width / 4, height / 4) }
     }
 
     /**
@@ -826,8 +833,10 @@ private class Pass(
      * picture stays as it was before it (the phone's tones with our own colors, or without the phone's detail). Takes [finished] over.
      */
     private fun phoneLook(finished: Texture, phone: Phone): Texture {
-        val colored = extra { colors(finished, phone) } ?: return finished
+        val tabled = extra { colors(finished, phone) } ?: return finished
         finished.close()
+        val gridded = extra { colorGrid(tabled, phone) }
+        val colored = gridded?.also { tabled.close() } ?: tabled
         if (keepUnguided) beforeDetail = runCatching { toBytes(colored) }.getOrNull()
         val detailed = extra { detail(colored, phone) } ?: return colored
         colored.close()
@@ -864,6 +873,7 @@ private class Pass(
         val sw = small.width
         val sh = small.height
         val fit = Guided.fitColor(small.use { gpu.read(it, 3) }, phone.small, sw, sh)
+        phone.colorFit = fit
         mark("guide: colors")
         val lutTexture = gpu.texture(Guided.LUT * Guided.LUT, Guided.LUT, GLES30.GL_RGBA32F).also { t ->
             val data = ByteBuffer.allocateDirect(fit.lut.size / 3 * 16).order(ByteOrder.nativeOrder()).asFloatBuffer()
@@ -894,6 +904,46 @@ private class Pass(
             }
         }
         return colored
+    }
+
+    /**
+     * The phone's colors place by place: [ColorGrid] fitted on quarter-size copies of [colored] and the photo, [Shaders.COLOR_GRID] at full size,
+     * faded toward the photo's frame edge as the leftover light.
+     */
+    private fun colorGrid(colored: Texture, phone: Phone): Texture {
+        val fit = phone.colorFit ?: error("no color fit")
+        val w = colored.width
+        val h = colored.height
+        mark("guide: color grid fit")
+        val small = downMean(colored, 4, luminance = false)
+        val sw = small.width
+        val sh = small.height
+        val photo = runCatching { phone.gridPhoto?.get() }.getOrNull()?.takeIf { it.width == sw && it.height == sh } ?: phone.placement.sample(sw, sh)
+        val grid = Guided.fitColorGrid(small.use { gpu.read(it, 3) }, photo, sw, sh)
+        mark("guide: color grid")
+        val bins = ColorGrid.L_BINS * (ColorGrid.HUES + 1)
+        val gridTexture = gpu.texture(bins * 3, grid.gy * grid.gx, GLES30.GL_RGBA32F).also { t ->
+            // Each cell's three channels, each as its 4 coefficients ([L a b 1] · column)
+            val data = ByteBuffer.allocateDirect(grid.coefficients.size / 12 * 3 * 16).order(ByteOrder.nativeOrder()).asFloatBuffer()
+            for (cell in 0 until grid.coefficients.size / 12) for (c in 0 until 3) for (k in 0 until 4) data.put(grid.coefficients[cell * 12 + k * 3 + c])
+            gpu.upload(t, GLES30.GL_RGBA, GLES30.GL_FLOAT, data)
+        }
+        val fadeTexture = gpu.texture(fit.width, fit.height, GLES30.GL_R32F).also { t ->
+            gpu.upload(t, GLES30.GL_RED, GLES30.GL_FLOAT, ByteBuffer.allocateDirect(fit.fade.size * 4).order(ByteOrder.nativeOrder()).asFloatBuffer().put(fit.fade))
+        }
+        val out = gpu.texture(w, h, GLES30.GL_RGBA32F)
+        gridTexture.use { g ->
+            fadeTexture.use { f ->
+                gpu.run(Shaders.COLOR_GRID, w, h, samplers = listOf(colored, g, f), images = listOf(out)) {
+                    ints("size", w, h)
+                    ints("fadeSize", fit.width, fit.height)
+                    ints("cells", grid.gy, grid.gx)
+                    float("neutral", ColorGrid.NEUTRAL_CHROMA)
+                    float("cap", ColorGrid.CAP)
+                }
+            }
+        }
+        return out
     }
 
     /**

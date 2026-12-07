@@ -34,6 +34,25 @@ float linearFromSrgb(float e) {
      * How saturated a color is, from each channel's ratio to the luma: (1 − smallest / largest)², 0 for gray, 1 for a primary (the prototype's
      * `develop.saturated_share`).
      */
+    /** A small map ([fade], [fadeSize]) stretched over a picture of [size] as OpenCV's linear resize: the fade toward the phone photo's frame edge. */
+    private const val FADE_AT = """
+float fadeAt(highp sampler2D fade, ivec2 fadeSize, ivec2 size, ivec2 p) {
+    vec2 at = (vec2(p) + 0.5) * vec2(fadeSize) / vec2(size) - 0.5;
+    vec2 base = floor(at);
+    vec2 f = at - base;
+    ivec2 i0 = ivec2(base);
+    ivec2 a = clamp(i0, ivec2(0), fadeSize - 1);
+    ivec2 b = clamp(i0 + 1, ivec2(0), fadeSize - 1);
+    if (at.x < 0.0) f.x = 0.0;
+    if (at.y < 0.0) f.y = 0.0;
+    if (i0.x >= fadeSize.x - 1) f.x = 0.0;
+    if (i0.y >= fadeSize.y - 1) f.y = 0.0;
+    float top = mix(texelFetch(fade, ivec2(a.x, a.y), 0).r, texelFetch(fade, ivec2(b.x, a.y), 0).r, f.x);
+    float bottom = mix(texelFetch(fade, ivec2(a.x, b.y), 0).r, texelFetch(fade, ivec2(b.x, b.y), 0).r, f.x);
+    return mix(top, bottom, f.y);
+}
+"""
+
     private const val SATURATION = """
 float saturatedShare(vec3 q) {
     float s = 1.0 - min(q.r, min(q.g, q.b)) / max(max(q.r, max(q.g, q.b)), 1e-6);
@@ -960,7 +979,7 @@ void main() {
 
     /** The phone's look's programs, compiled with the warm-up (it develops without a photo of the phone). */
     val PHONE_PROGRAMS: List<String> get() = listOf(
-        PHONE_LOG, PHONE_MEDIAN, PHONE_ABOVE, PHONE_PRODUCTS, PHONE_CROSS, FLATNESS, PHONE_LIFT, PHONE_CURVE, PHONE_APPLY, DETAIL_LIGHTNESS, DETAIL_SQUARE, DETAIL_COLLAPSE, DETAIL_FINISH, pyrDown("r32f"), boxDirect("r32f"), boxRows("r32f"), boxColumns("r32f"),
+        PHONE_LOG, PHONE_MEDIAN, PHONE_ABOVE, PHONE_PRODUCTS, PHONE_CROSS, FLATNESS, PHONE_LIFT, PHONE_CURVE, PHONE_APPLY, COLOR_GRID, DETAIL_LIGHTNESS, DETAIL_SQUARE, DETAIL_COLLAPSE, DETAIL_FINISH, pyrDown("r32f"), boxDirect("r32f"), boxRows("r32f"), boxColumns("r32f"),
         GAIN_FROM_SCENE, DOWN_MEAN_SINGLE,
     )
 
@@ -969,7 +988,7 @@ void main() {
      * lightness at the place and brightness (trilinear) over ours, at most [stops] either way, weighed by the fade (the small map stretched as OpenCV's
      * linear resize) – as a change of L* alone, the color's a* and b* kept.
      */
-    const val PHONE_APPLY = HEAD + GRID + """
+    const val PHONE_APPLY = HEAD + GRID + FADE_AT + """
 layout(binding = 0) uniform sampler2D display;
 layout(binding = 1) uniform sampler2D lut;
 layout(binding = 2) uniform sampler2D light;
@@ -1011,21 +1030,6 @@ float lightness(ivec2 p, float l) {
     }
     return clamp(total, 0.0, 1.0);
 }
-float fadeAt(ivec2 p) {
-    vec2 at = (vec2(p) + 0.5) * vec2(fadeSize) / vec2(size) - 0.5;
-    vec2 base = floor(at);
-    vec2 f = at - base;
-    ivec2 i0 = ivec2(base);
-    ivec2 a = clamp(i0, ivec2(0), fadeSize - 1);
-    ivec2 b = clamp(i0 + 1, ivec2(0), fadeSize - 1);
-    if (at.x < 0.0) f.x = 0.0;
-    if (at.y < 0.0) f.y = 0.0;
-    if (i0.x >= fadeSize.x - 1) f.x = 0.0;
-    if (i0.y >= fadeSize.y - 1) f.y = 0.0;
-    float top = mix(texelFetch(fade, ivec2(a.x, a.y), 0).r, texelFetch(fade, ivec2(b.x, a.y), 0).r, f.x);
-    float bottom = mix(texelFetch(fade, ivec2(a.x, b.y), 0).r, texelFetch(fade, ivec2(b.x, b.y), 0).r, f.x);
-    return mix(top, bottom, f.y);
-}
 // CIELAB's f and its inverse (OpenCV's float Lab: D65, the sRGB primaries)
 float labF(float t) { return t > 0.008856 ? pow(t, 1.0 / 3.0) : 7.787 * t + 16.0 / 116.0; }
 float labInverse(float f) { return f > 0.206893 ? f * f * f : (f - 16.0 / 116.0) / 7.787; }
@@ -1038,7 +1042,7 @@ void main() {
     vec3 c = table(texelFetch(display, p, 0).rgb);
     float y = max(dot(c, LUMA), 1e-3);
     float g = clamp(log2(max(lightness(p, y), 1e-3) / y), -stops, stops);
-    vec3 gained = clamp(c * exp2(g * fadeAt(p)), 0.0, 1.0);
+    vec3 gained = clamp(c * exp2(g * fadeAt(fade, fadeSize, size, p)), 0.0, 1.0);
     // The gain's change of L* only, a* and b* kept (on all three channels a darkened red lost its color): L* moves f(Y), and f(X), f(Z) move with it
     vec3 xyz = TO_XYZ * linearOf(c);
     float fx = labF(xyz.x / 0.950456);
@@ -1135,6 +1139,83 @@ void main() {
     float gain = table[i0 * 4 + j0] * (1.0 - di) * (1.0 - dj) + table[(i0 + 1) * 4 + j0] * di * (1.0 - dj)
         + table[i0 * 4 + j0 + 1] * (1.0 - di) * dj + table[(i0 + 1) * 4 + j0 + 1] * di * dj;
     imageStore(dst, p, vec4(up(collapsed, p, coarserSize).r + gain * band));
+}
+"""
+
+    /**
+     * The phone's colors place by place ([ColorGrid]): each pixel in Oklab through its 24 cells' affine transforms (4 places × 2 lightness bins × 3 hue
+     * bins: the two nearest sectors and the near-gray one, soft by angle and chroma), the change capped at [cap] and weighed by the fade (as
+     * [PHONE_APPLY]'s); [grid]'s texel (((lightness × 7 + hue) × 3 + channel), row × columns + column) holds a channel's 4 coefficients. Oklab: Björn
+     * Ottosson (2020), public domain / MIT.
+     */
+    const val COLOR_GRID = HEAD + GRID + FADE_AT + """
+layout(binding = 0) uniform sampler2D display;
+layout(binding = 1) uniform sampler2D grid;
+layout(binding = 2) uniform sampler2D fade;
+layout(rgba32f, binding = 0) writeonly uniform highp image2D dst;
+uniform ivec2 size;
+uniform ivec2 fadeSize;
+uniform ivec2 cells;
+uniform float neutral;
+uniform float cap;
+const int L_BINS = 4;
+const int HUES = 6;
+vec3 toOklab(vec3 c) {
+    vec3 l = vec3(linearFromSrgb(clamp(c.r, 0.0, 1.0)), linearFromSrgb(clamp(c.g, 0.0, 1.0)), linearFromSrgb(clamp(c.b, 0.0, 1.0)));
+    vec3 lms = vec3(dot(vec3(0.4122214708, 0.5363325363, 0.0514459929), l), dot(vec3(0.2119034982, 0.6806995451, 0.1073969566), l),
+        dot(vec3(0.0883024619, 0.2817188376, 0.6299787005), l));
+    lms = pow(max(lms, vec3(0.0)), vec3(1.0 / 3.0));
+    return vec3(dot(vec3(0.2104542553, 0.7936177850, -0.0040720468), lms), dot(vec3(1.9779984951, -2.4285922050, 0.4505937099), lms),
+        dot(vec3(0.0259040371, 0.7827717662, -0.8086757660), lms));
+}
+vec3 fromOklab(vec3 lab) {
+    vec3 lms = vec3(dot(vec3(1.0, 0.3963377774, 0.2158037573), lab), dot(vec3(1.0, -0.1055613458, -0.0638541728), lab),
+        dot(vec3(1.0, -0.0894841775, -1.2914855480), lab));
+    lms = lms * lms * lms;
+    vec3 l = clamp(vec3(dot(vec3(4.0767416621, -3.3077115913, 0.2309699292), lms), dot(vec3(-1.2684380046, 2.6097574011, -0.3413193965), lms),
+        dot(vec3(-0.0041960863, -0.7034186147, 1.7076147010), lms)), 0.0, 1.0);
+    return vec3(srgb(l.r), srgb(l.g), srgb(l.b));
+}
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= size.x || p.y >= size.y) return;
+    vec3 lab = toOklab(texelFetch(display, p, 0).rgb);
+    float fy = (float(p.y) + 0.5) / float(size.y) * float(cells.x - 1);
+    float fx = (float(p.x) + 0.5) / float(size.x) * float(cells.y - 1);
+    int y0 = clamp(int(floor(fy)), 0, cells.x - 2);
+    int x0 = clamp(int(floor(fx)), 0, cells.y - 2);
+    float ty = fy - float(y0);
+    float tx = fx - float(x0);
+    float lv = clamp(lab.x, 0.0, 1.0) * float(L_BINS - 1);
+    int l0 = clamp(int(floor(lv)), 0, L_BINS - 2);
+    float tl = lv - float(l0);
+    float gray = clamp(1.0 - length(lab.yz) / neutral, 0.0, 1.0);
+    // atan(0, 0) is undefined (pure black has a = b = 0, and may give NaN on some GPUs); a fully gray color takes no sector anyway
+    float hv = gray < 1.0 ? mod(atan(lab.z, lab.y) / 6.28318530718, 1.0) * float(HUES) : 0.0;
+    int h0 = int(floor(hv)) % HUES;
+    float th = hv - floor(hv);
+    int hb[3] = int[3](h0, (h0 + 1) % HUES, HUES);
+    float hw[3] = float[3]((1.0 - gray) * (1.0 - th), (1.0 - gray) * th, gray);
+    vec4 x = vec4(lab, 1.0);
+    vec3 moved = vec3(0.0);
+    for (int dy = 0; dy < 2; dy++) for (int dx = 0; dx < 2; dx++) {
+        float ws = (dy == 0 ? 1.0 - ty : ty) * (dx == 0 ? 1.0 - tx : tx);
+        int row = (y0 + dy) * cells.y + x0 + dx;
+        for (int dl = 0; dl < 2; dl++) {
+            float wl = ws * (dl == 0 ? 1.0 - tl : tl);
+            for (int k = 0; k < 3; k++) {
+                float wt = wl * hw[k];
+                if (wt <= 0.0) continue;
+                int col = ((l0 + dl) * (HUES + 1) + hb[k]) * 3;
+                moved += wt * vec3(dot(x, texelFetch(grid, ivec2(col, row), 0)), dot(x, texelFetch(grid, ivec2(col + 1, row), 0)),
+                    dot(x, texelFetch(grid, ivec2(col + 2, row), 0)));
+            }
+        }
+    }
+    vec3 d = moved - lab;
+    float n = length(d);
+    d *= min(1.0, cap / max(n, 1e-9)) * fadeAt(fade, fadeSize, size, p);
+    imageStore(dst, p, vec4(fromOklab(lab + d), 1.0));
 }
 """
 
