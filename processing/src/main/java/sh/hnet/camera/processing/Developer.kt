@@ -309,6 +309,28 @@ class Developer(private val cache: File? = null) : AutoCloseable {
     }
 }
 
+/** Light off its 5 × 5 median by under this many noise deviations is flat: its colors take the wide median fully ([Shaders.WIDE_COLOR]). */
+private const val FLAT_LOW_DEVIATIONS = 2f
+
+/** From this many deviations up the light has a step there and the pixel keeps its own colors. */
+private const val FLAT_HIGH_DEVIATIONS = 4f
+
+/**
+ * [Shaders.FINISH] keeps a pixel's own color (each channel's ratio to the luma) where it differs from the half-size one by more than this plus
+ * [OWN_COLOR_BY_NOISE] times its noise, fully [OWN_COLOR_SPAN] further: a neon's red beside its white core took the core's white at its own low luma.
+ */
+private const val OWN_COLOR_FROM = 0.3f
+private const val OWN_COLOR_SPAN = 0.3f
+
+/** A dark noisy pixel's own ratio is mostly noise: without this the color noise in a night scene's shadows grew by half. */
+private const val OWN_COLOR_BY_NOISE = 15f
+
+/**
+ * Both sharpenings ([Shaders.FINISH], [Shaders.DETAIL_FINISH]) darken a saturated color at most to this times its saturation² of its own luma: a neon's
+ * red (luma about 0.2, its red channel at the top) beside its white core took an undershoot larger than its whole luma and went black.
+ */
+private const val SATURATED_KEEP = 0.8f
+
 /**
  * One development, step by step; every texture is closed as soon as the next step has what it needs. [raws] holds the frames as 16-bit layers (closed once
  * merged); a single frame is its [layer].
@@ -459,12 +481,12 @@ private class Pass(
         val neutral = timed("neutralMs") { neutral(cells.first, cells.second, cells.third) }
         val balance = DoubleArray(3) { 1 / neutral[it] }.also { it[1] *= look.green.toDouble() }
         val matrix = ColorMath.cameraToSrgb(meta, neutral, look)
-        if (aligned == null) return Triple(timed("demosaicMs") { normalized.use { demosaic(it, balance, matrix) } }, cells.first, neutral)
+        if (aligned == null) return Triple(timed("demosaicMs") { shadeAlpha(normalized.use { demosaic(it, balance, matrix) }) }, cells.first, neutral)
         normalized.close()
         val merge = KernelMerge(gpu, series, width, height, ::mark)
         val (tilesX, tilesY) = aligned.tiles
         val weights = timed("robustnessMs") { merge.robustness(raws, aligned.flows, aligned.reference, aligned.others, tilesX, tilesY) }
-        try {
+        val gathered = try {
             val used = merge.meanWeight(weights)
             stats["otherFramesUsed"] = used
             report = report?.let { MergeReport(it.reference, used, it.shifts, it.tilesX, it.tilesY, it.sharpness) }
@@ -478,6 +500,7 @@ private class Pass(
                 trackPeak()
                 try {
                     gpu.compile(Shaders.WRONSKI_ACCUMULATE)
+                    for (program in listOf(Shaders.FALSE_COLOR, Shaders.FLAT_OFF, Shaders.WIDE_COLOR_FIRST, Shaders.WIDE_COLOR)) gpu.compile(program)
                     // Out of memory at the merge's peak shows only as the GL's error: failed here, the frames are still there for the reference alone
                     gpu.error().takeIf { it != GLES30.GL_NO_ERROR }?.let { error("GL 0x${Integer.toHexString(it)} before the gathering") }
                 } catch (e: Throwable) {
@@ -485,12 +508,110 @@ private class Pass(
                     throw e
                 }
                 raws.close()
-                val rgb = prepared.use { timed("gatherMs") { merge.accumulate(it, weights, aligned.flows, precision, aligned.reference, tilesX, tilesY, matrix) } }
-                trackPeak()
-                return Triple(rgb, cells.first, neutral)
+                prepared.use { timed("gatherMs") { merge.accumulate(it, weights, aligned.flows, precision, aligned.reference, tilesX, tilesY, matrix) } }
             }
         } finally {
             weights.close()
+        }
+        trackPeak()
+        // After the merge's weights and kernels went (two full-size pictures less at the suppression's peak)
+        val rgb = timed("falseColorMs") { falseColor(gathered) }
+        return Triple(rgb, cells.first, neutral)
+    }
+
+    /**
+     * The merge's false color at fine edges suppressed ([Shaders.FALSE_COLOR] twice), then its chroma noise's blobs where the light is flat
+     * ([Shaders.FLAT_OFF], [Shaders.WIDE_COLOR_FIRST], [Shaders.WIDE_COLOR]; the noise with the lens shading's gain, which also scales the frames
+     * averaged in alpha for [Shaders.TONE_OUT]): a new texture; [rgb] is closed after the first pass. At most two full-size pictures and two
+     * single-channel ones at a time.
+     */
+    private fun falseColor(rgb: Texture): Texture {
+        val w = rgb.width
+        val h = rgb.height
+        // A pass of [program] from [src] (closed after it) into a new texture of [format]
+        fun pass(src: Texture, format: Int, program: String): Texture =
+            src.use {
+                gpu.texture(w, h, format).also { out ->
+                    try {
+                        gpu.run(program, w, h, samplers = listOf(it), images = listOf(out)) { ints("size", w, h) }
+                    } catch (e: Throwable) {
+                        out.close()
+                        throw e
+                    }
+                }
+            }
+        // [rgb] is this function's from the start: a progress report that throws (a cancel) mustn't leave it open
+        try {
+            mark("false color")
+        } catch (e: Throwable) {
+            rgb.close()
+            throw e
+        }
+        val twice = pass(pass(rgb, GLES30.GL_RGBA16F, Shaders.FALSE_COLOR), GLES30.GL_RGBA16F, Shaders.FALSE_COLOR)
+        val map = meta.shading
+        // The lens shading map and the noise profile, as both programs read them
+        val shadeUniforms: Uniforms.() -> Unit = {
+            int("hasShading", if (map == null) 0 else 1)
+            ints("mapSize", map?.columns ?: 1, map?.rows ?: 1)
+            ints("size", w, h)
+            float("noiseS", meta.noiseS.toFloat())
+            float("noiseO", meta.noiseO.toFloat())
+        }
+        try {
+            val off = gpu.texture(w, h, GLES30.GL_R32F)
+            val shading = try {
+                shadingTexture()
+            } catch (e: Throwable) {
+                off.close()
+                throw e
+            }
+            return shading.use { shade ->
+                off.use {
+                    gpu.run(Shaders.FLAT_OFF, w, h, samplers = listOf(twice, shade), images = listOf(it), uniforms = shadeUniforms)
+                    val wide = gpu.texture(w, h, GLES30.GL_R32UI)
+                    wide.use { first ->
+                        gpu.run(Shaders.WIDE_COLOR_FIRST, w, h, samplers = listOf(twice), images = listOf(first)) { ints("size", w, h) }
+                        gpu.texture(w, h, GLES30.GL_RGBA16F).also { out ->
+                            try {
+                                gpu.run(Shaders.WIDE_COLOR, w, h, samplers = listOf(first, shade, twice, off), images = listOf(out)) {
+                                    shadeUniforms()
+                                    float("flatLow", FLAT_LOW_DEVIATIONS)
+                                    float("flatHigh", FLAT_HIGH_DEVIATIONS)
+                                }
+                            } catch (e: Throwable) {
+                                out.close()
+                                throw e
+                            }
+                        }
+                    }
+                }
+            }
+        } finally {
+            twice.close()
+        }
+    }
+
+    /** A single frame's picture with its alpha for the noise ([Shaders.SHADE_ALPHA]): a new texture, [rgb] closed. */
+    private fun shadeAlpha(rgb: Texture): Texture = rgb.use { src ->
+        val w = src.width
+        val h = src.height
+        val map = meta.shading
+        shadingTexture().use { shade ->
+            gpu.texture(w, h, GLES30.GL_RGBA16F).also { out ->
+                try {
+                    gpu.run(Shaders.SHADE_ALPHA, w, h, samplers = listOf(src, shade), images = listOf(out)) {
+                        int("hasShading", if (map == null) 0 else 1)
+                        ints("mapSize", map?.columns ?: 1, map?.rows ?: 1)
+                        ints("size", w, h)
+                        float("noiseS", meta.noiseS.toFloat())
+                        float("noiseO", meta.noiseO.toFloat())
+                        float("frames", frames.toFloat())
+                    }
+                } catch (e: Throwable) {
+                    out.close()
+                    throw e
+                }
+            }
         }
     }
 
@@ -517,7 +638,8 @@ private class Pass(
             float("noiseS", meta.noiseS.toFloat())
             float("noiseO", meta.noiseO.toFloat())
             float("frames", frames.toFloat())
-            int("fromAlpha", if (frames > 1) 1 else 0)
+            // Every picture carries its frames in alpha now (the merge's, or a single frame's with the shading: SHADE_ALPHA)
+            int("fromAlpha", 1)
             ints("size", w, h)
         }
         return d to n
@@ -539,9 +661,25 @@ private class Pass(
         val sw = small.width
         val sh = small.height
         val linear = small.use { gpu.read(it, 3) }.also { v -> for (i in v.indices) v[i] *= short.toFloat() }
-        val placement = Guided.place(Guided.provisional(linear), sw, sh, rgb.width, rgb.height, photo) ?: return null
-        stats["guideScale"] = placement.scale
-        stats["guideScore"] = placement.score
+        val found = Guided.place(Guided.provisional(linear), sw, sh, rgb.width, rgb.height, photo) ?: return null
+        stats["guideScale"] = found.scale
+        stats["guideScore"] = found.score
+        stats["guideTx"] = found.tx
+        stats["guideTy"] = found.ty
+        // D54: each place's own correction, measured on our gray at half size (the luminance lifted and encoded as the registration's copy)
+        mark("place: tiles")
+        val lift = Guided.provisionalGain(linear)
+        val half = downMean(rgb, 2, luminance = true, format = GLES30.GL_R32F).use { t ->
+            val w = t.width
+            PhonePlace.Gray(w, t.height, gpu.read(t, 1).also { v ->
+                Stats.parallel(t.height) { y -> for (i in y * w until (y + 1) * w) v[i] = Guided.provisionalGray(v[i] * short.toFloat(), lift) }
+            })
+        }
+        val placement = found.refined(half)
+        placement.field?.let {
+            stats["guideTilesSure"] = it.sure.toDouble()
+            stats["guideTiles"] = it.tiles.toDouble()
+        }
         mark("place: curve")
         val sampled = placement.sample(sw, sh)
         val curve = Guided.fitCurve(linear, sampled, flatness(rgb, short, sw, sh)) ?: return null
@@ -600,7 +738,7 @@ private class Pass(
 
     /**
      * Our linear picture at the highlights' gain through the phone's tone curve ([Shaders.PHONE_LIFT], [Shaders.PHONE_CURVE]), as our own curve's value:
-     * the curve on the edge-aware base of the log luminance (D53: the guided filter of it by its [median], radius [Guided.BASE_RADIUS]), its lift over
+     * the curve on the edge-aware base of the log luminance (D53: the log luminance held at least at its [median], guided filter by the median, radius [Guided.BASE_RADIUS]), its lift over
      * the base evened out by a guided filter by the log luminance (radius [Guided.LIFT_RADIUS]) and added to the log luminance, so the finer detail
      * stays; one channel per texture.
      */
@@ -614,7 +752,13 @@ private class Pass(
             ints("size", w, h)
         }
         val lift = median(logs).use { guide ->
-            val (slopes, offsets) = guidedCoefficients(guide, logs, Guided.BASE_RADIUS, Guided.BASE_EPS)
+            // The log luminance held at least at the guide: where the median took thin dark letters away the log luminance made linear in the
+            // guide took the window's mean, darker than the paper, and the paper beside text got a light rim; the guide alone dimmed thin bright
+            // frames, which the larger of the two keeps
+            val (slopes, offsets) = gpu.texture(w, h, GLES30.GL_R32F).use { above ->
+                gpu.run(Shaders.PHONE_ABOVE, w, h, samplers = listOf(logs, guide), images = listOf(above)) { ints("size", w, h) }
+                guidedCoefficients(guide, above, Guided.BASE_RADIUS, Guided.BASE_EPS)
+            }
             val out = gpu.texture(w, h, GLES30.GL_R32F)
             slopes.use { a ->
                 offsets.use { b ->
@@ -826,7 +970,10 @@ private class Pass(
             levels.forEach { it.close() }
             levels.clear()
             val out = gpu.texture(w, h, GLES30.GL_RGBA32F)
-            gpu.run(Shaders.DETAIL_FINISH, w, h, samplers = listOf(display, collapsed!!), images = listOf(out)) { ints("size", w, h) }
+            gpu.run(Shaders.DETAIL_FINISH, w, h, samplers = listOf(display, collapsed!!), images = listOf(out)) {
+                ints("size", w, h)
+                float("keep", SATURATED_KEEP)
+            }
             return out
         } finally {
             levels.forEach { it.close() }
@@ -1314,6 +1461,12 @@ private class Pass(
             }
         }
 
+        mark("finish: own color")
+        // Each pixel's own color at full size, for where the half-size one is a whole hue off (read in the last pass, after the picture is closed;
+        // red and blue packed in 32 bits)
+        val own = gpu.texture(w, h, GLES30.GL_R32UI)
+        gpu.run(Shaders.OWN_COLOR, w, h, samplers = listOf(display), images = listOf(own)) { ints("size", w, h) }
+
         mark("finish: luma")
         val noise4 = noise.use { gauss(it, 4.0) }
         // D49: the luma's guided filter in two passes with their 5 × 5 boxes in shared memory (the moments and the boxes as full-size textures took
@@ -1346,14 +1499,20 @@ private class Pass(
             luma.use { l ->
                 blurred.use { b ->
                     noise4.use { n4 ->
-                        gpu.run(Shaders.FINISH, w, h, samplers = listOf(r, l, b, n4), images = listOf(out)) {
-                            ints("size", w, h)
-                            ints("halfSize", hw, hh)
-                            float("saturation", look.saturation)
-                            float("sharpen", look.sharpen)
-                            int("hueCount", hues.size / 2)
-                            floats("hueAt", FloatArray(16) { if (it < hues.size / 2) hues[it * 2] else 0f })
-                            floats("hueTurn", FloatArray(16) { if (it < hues.size / 2) hues[it * 2 + 1] else 0f })
+                        own.use { o ->
+                            gpu.run(Shaders.FINISH, w, h, samplers = listOf(r, l, b, n4, o), images = listOf(out)) {
+                                ints("size", w, h)
+                                ints("halfSize", hw, hh)
+                                float("saturation", look.saturation)
+                                float("sharpen", look.sharpen)
+                                float("ownFrom", OWN_COLOR_FROM)
+                                float("ownSpan", OWN_COLOR_SPAN)
+                                float("ownByNoise", OWN_COLOR_BY_NOISE)
+                                float("keep", SATURATED_KEEP)
+                                int("hueCount", hues.size / 2)
+                                floats("hueAt", FloatArray(16) { if (it < hues.size / 2) hues[it * 2] else 0f })
+                                floats("hueTurn", FloatArray(16) { if (it < hues.size / 2) hues[it * 2 + 1] else 0f })
+                            }
                         }
                     }
                 }

@@ -140,11 +140,13 @@ internal object Guided {
     const val FIT_SHIFT = 1
 
     /**
-     * The tone curve's base (D53): the guided filter of the log luminance by its median over 15 pixels along rows, then columns, at least the
-     * luminance's own 3 × 3 mean ([Shaders.PHONE_MEDIAN]; radius 16 dimmed a window's thin frames on a dark wall by a third, the owner), this
-     * radius (pixels), edges over √[BASE_EPS] stops kept. Where the median keeps an edge (a lamp, a TV's frame) the base keeps it; where it is flat –
-     * thin dark branches against the sky, a screen's letters, noise – the base is the window's mean, so a branch takes the sky's lift, not a shadow's.
-     * The owner saw the closing tried first, as the base a dark oval in a sky and noise between letters, as the guide blocks between lines of text.
+     * The tone curve's base (D53): the guide – the log luminance's median over 15 pixels along rows, then columns, at least the luminance's own
+     * 3 × 3 mean ([Shaders.PHONE_MEDIAN]; radius 16 dimmed a window's thin frames on a dark wall by a third, the owner) – smoothed by itself with
+     * the guided filter of this radius (pixels), edges over √[BASE_EPS] stops kept. Where the median keeps an edge (a lamp, a TV's frame) the base
+     * keeps it; where it took thin dark structures away – branches against the sky, a screen's or a page's letters – the base is their surroundings'
+     * level, so a branch takes the sky's lift, not a shadow's. The log luminance made linear in the guide (until 6 Dec 2026) took the window's mean
+     * there, letters included, and lit the paper beside them (a light rim). The owner saw the closing tried first, as the base a dark oval in a sky
+     * and noise between letters, as the guide blocks between lines of text.
      */
     const val BASE_RADIUS = 4
     const val BASE_EPS = 0.25f
@@ -179,6 +181,14 @@ internal object Guided {
     private const val GAIN_MIN = 0.8f
     private const val GAIN_MAX = 1.8f
 
+    /**
+     * The detail gain's ceiling for the faintest amplitude bins (in [A_EDGES]' order): under 0.5 L* our octaves are mostly the sensor's noise, while
+     * the photo's are texture after its denoising and sharpening – matching them multiplied our noise by up to 1.8 (6 Dec 2026, the owner: "the
+     * noise at edges went up"; fine noise in flat places 4–20 % down, the edges unchanged). The next bin (0.5–1.5 L*) holds a wooden floor's grain:
+     * a ceiling there too (1.2) took it away (the owner: "a blurred patch").
+     */
+    private val LOW_CAPS = floatArrayOf(1.2f)
+
     /** The octave's local amplitude: its square blurred by this σ (in the level's own pixels). */
     const val AMPLITUDE_SIGMA = 2.0
 
@@ -188,12 +198,48 @@ internal object Guided {
 
     private val LUMA = doubleArrayOf(0.2126, 0.7152, 0.0722)
 
-    /** Where the photo lies on our picture ([fullWidth] × [fullHeight]), as [place] found it. */
+    /**
+     * Where the photo lies on our picture ([fullWidth] × [fullHeight]), as [place] found it: a scale and a shift, and after [refined] each place's own
+     * correction (D54).
+     */
     class Placement internal constructor(
-        private val guide: GuideImage, private val fullWidth: Int, private val fullHeight: Int, val scale: Double, private val tx: Double, private val ty: Double, val score: Double,
+        private val guide: GuideImage, private val fullWidth: Int, private val fullHeight: Int, val scale: Double, internal val tx: Double, internal val ty: Double, val score: Double,
         /** [scale] over the one the sizes and the zoom say (the camera's own crop of its photo). */
         internal val relative: Double,
+        /** D54: the photo's full-size coordinates at each place of ours; null: the scale and shift alone. */
+        internal val field: PhonePlace.Field? = null,
     ) {
+        /** The photo's full-size X at our full-size ([x], [y]): the field's, else the scale and shift (around both centers). */
+        private fun photoX(x: Double, y: Double): Double = field?.photoX(x, y) ?: ((x - fullWidth / 2.0) * scale + guide.width * guide.subsample / 2.0 + tx)
+
+        /** As [photoX], down. */
+        private fun photoY(x: Double, y: Double): Double = field?.photoY(x, y) ?: ((y - fullHeight / 2.0) * scale + guide.height * guide.subsample / 2.0 + ty)
+
+        /**
+         * D54: this placement with each place's own correction, measured against [ours] – our picture's gray at half size (0..255, sRGB-encoded;
+         * [fullWidth] / 2 × [fullHeight] / 2) – tile by tile ([PhonePlace]); itself when the photo isn't decoded at half or full size or the pictures
+         * are too small for a tile.
+         */
+        fun refined(ours: PhonePlace.Gray): Placement {
+            val photo = when (guide.subsample) {
+                2 -> guide
+                1 -> guide.reduced(2)
+                else -> return this
+            }
+            val values = FloatArray(photo.width * photo.height)
+            Stats.parallel(photo.height) { y ->
+                for (x in 0 until photo.width) {
+                    values[y * photo.width + x] = ((LUMA[0] * photo.at(x, y, 0) + LUMA[1] * photo.at(x, y, 1) + LUMA[2] * photo.at(x, y, 2)) * 255).toFloat()
+                }
+            }
+            val gray = PhonePlace.Gray(photo.width, photo.height, values)
+            // Photo X = scale · our X + offset, both full size from the corner
+            val ox = guide.width * guide.subsample / 2.0 + tx - fullWidth / 2.0 * scale
+            val oy = guide.height * guide.subsample / 2.0 + ty - fullHeight / 2.0 * scale
+            val field = PhonePlace.field(ours, gray, scale, ox, oy)?.halved() ?: return this
+            return Placement(guide, fullWidth, fullHeight, scale, tx, ty, score, relative, field)
+        }
+
         /**
          * The photo on a [w] × [h] grid over our picture: RGB (sRGB 0..1), each cell the mean over its whole area (k × k bilinear samples, k its size in
          * the photo's pixels rounded up – as OpenCV's area resize of the prototype's moved photo: one sample at the center blurred the photo's finest
@@ -229,10 +275,12 @@ internal object Guided {
             val sy = map.height.toDouble() / guide.height
             val inside = BooleanArray(w * h)
             Stats.parallel(h) { v ->
-                val gy = ((v + 0.5) * fullHeight / h - fullHeight / 2.0) * scale / f + (guide.height / 2.0 + ty / f) - 0.5
-                if (gy - stepY / 2 < -0.5 || gy + stepY / 2 > guide.height - 0.5) return@parallel
+                val y = (v + 0.5) * fullHeight / h
                 for (u in 0 until w) {
-                    val gx = ((u + 0.5) * fullWidth / w - fullWidth / 2.0) * scale / f + (guide.width / 2.0 + tx / f) - 0.5
+                    val x = (u + 0.5) * fullWidth / w
+                    val gy = photoY(x, y) / f - 0.5
+                    if (gy - stepY / 2 < -0.5 || gy + stepY / 2 > guide.height - 0.5) continue
+                    val gx = photoX(x, y) / f - 0.5
                     if (gx - stepX / 2 < -0.5 || gx + stepX / 2 > guide.width - 0.5) continue
                     var sum = 0f
                     for (b in 0 until ky) for (a in 0 until kx) {
@@ -264,11 +312,13 @@ internal object Guided {
             // Each row on its own (the rows spread over the cores)
             Stats.parallel(h) { v ->
                 val sum = FloatArray(3)
-                // The guide's coordinates (Registration.guideX and guideY rearranged), inline: a half-size grid has 3 million cells
-                val gy = ((v + 0.5) * fullHeight / h - fullHeight / 2.0) * scale / f + (guide.height / 2.0 + ty / f) - 0.5
-                if (gy - stepY / 2 < -0.5 || gy + stepY / 2 > guide.height - 0.5) return@parallel
+                // The guide's coordinates (Registration.guideX and guideY rearranged, or the field's), inline: a half-size grid has 3 million cells
+                val y = (v + 0.5) * fullHeight / h
                 for (u in 0 until w) {
-                    val gx = ((u + 0.5) * fullWidth / w - fullWidth / 2.0) * scale / f + (guide.width / 2.0 + tx / f) - 0.5
+                    val x = (u + 0.5) * fullWidth / w
+                    val gy = photoY(x, y) / f - 0.5
+                    if (gy - stepY / 2 < -0.5 || gy + stepY / 2 > guide.height - 0.5) continue
+                    val gx = photoX(x, y) / f - 0.5
                     if (gx - stepX / 2 < -0.5 || gx + stepX / 2 > guide.width - 0.5) continue
                     val i = v * w + u
                     inside[i] = true
@@ -314,12 +364,20 @@ internal object Guided {
      * so the structure is where the photo's is (the photo's tones lift the darker parts a lot).
      */
     fun provisional(linear: FloatArray): FloatArray {
+        val gain = provisionalGain(linear)
+        return FloatArray(linear.size) { srgb(linear[it] * gain).toFloat() }
+    }
+
+    /** [provisional]'s lift: what brings the small copy's log-average luminance to a mid-gray. */
+    fun provisionalGain(linear: FloatArray): Double {
         val n = linear.size / 3
         var logs = 0.0
         for (i in 0 until n) logs += ln(max(luma(linear, i), FLOOR.toDouble()))
-        val gain = 0.18 / exp(logs / max(n, 1))
-        return FloatArray(linear.size) { srgb(linear[it] * gain).toFloat() }
+        return 0.18 / exp(logs / max(n, 1))
     }
+
+    /** D54: a linear luminance (at the highlights' gain) lifted by [gain] ([provisionalGain]) and sRGB-encoded, 0..255 – our gray for [Placement.refined]. */
+    fun provisionalGray(luminance: Float, gain: Double): Float = (srgb(luminance * gain) * 255).toFloat()
 
     /**
      * The prototype's `curve.fit_robust` (D53, 2 Dec 2026): our linear small copy's luminance (RGB at the highlights' gain) against the photo [sampled]
@@ -660,7 +718,10 @@ internal object Guided {
                     table[row * columns + c] = table[row * columns + filled.minBy { abs(it - c) }]
                 }
             }
-            fitted[j] = FloatArray(table.size) { table[it].coerceIn(GAIN_MIN, GAIN_MAX) }
+            fitted[j] = FloatArray(table.size) { cell ->
+                val column = cell % columns
+                (if (column < LOW_CAPS.size) min(table[cell], LOW_CAPS[column]) else table[cell]).coerceIn(GAIN_MIN, GAIN_MAX)
+            }
         }
         val all = List(FIT_SHIFT) { fitted[0]!! } + fitted.map { it!! }
         return FloatArray(LEVELS * rows * columns) { all[it / (rows * columns)][it % (rows * columns)] }
@@ -1305,8 +1366,8 @@ internal object Guided {
         const val NEAR_SCORE = 0.1
     }
 
-    /** A plain radix-2 FFT for the registration's squares. */
-    private object Fft {
+    /** A plain radix-2 FFT for the registration's squares (and [PhonePlace]'s tiles; the inverse scaled by 1/n a side). */
+    internal object Fft {
         fun size(atLeast: Int): Int {
             var n = 1
             while (n < atLeast) n = n shl 1

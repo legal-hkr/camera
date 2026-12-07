@@ -30,6 +30,17 @@ float linearFromSrgb(float e) {
 
     private const val GRID = "layout(local_size_x = 8, local_size_y = 8) in;\n"
 
+    /**
+     * How saturated a color is, from each channel's ratio to the luma: (1 − smallest / largest)², 0 for gray, 1 for a primary (the prototype's
+     * `develop.saturated_share`).
+     */
+    private const val SATURATION = """
+float saturatedShare(vec3 q) {
+    float s = 1.0 - min(q.r, min(q.g, q.b)) / max(max(q.r, max(q.g, q.b)), 1e-6);
+    return s * s;
+}
+"""
+
     /** Copies a texture's texels into a storage buffer (for reading back). */
     const val READ_BACK = HEAD + GRID + """
 layout(binding = 0) uniform sampler2D src;
@@ -396,6 +407,13 @@ void main() {
         for (int i = 0; i < 4; i++) line += wx[i] * texelFetch(src, ivec2(mirror(ix - 1 + i, size.x), y), 0);
         sum += wy[j] * line;
     }
+    // The alpha (the frames averaged, scaled for the noise) within its four nearest samples: the cubic's overshoot at a step (8 frames beside 1)
+    // would take a fifth of a frame and five times the noise
+    float a00 = texelFetch(src, ivec2(mirror(ix, size.x), mirror(iy, size.y)), 0).a;
+    float a10 = texelFetch(src, ivec2(mirror(ix + 1, size.x), mirror(iy, size.y)), 0).a;
+    float a01 = texelFetch(src, ivec2(mirror(ix, size.x), mirror(iy + 1, size.y)), 0).a;
+    float a11 = texelFetch(src, ivec2(mirror(ix + 1, size.x), mirror(iy + 1, size.y)), 0).a;
+    sum.a = clamp(sum.a, min(min(a00, a10), min(a01, a11)), max(max(a00, a10), max(a01, a11)));
     imageStore(dst, p, sum);
 }
 """
@@ -813,6 +831,22 @@ void main() {
 """
 
     /**
+     * D53: the larger of two pictures – the curve's base filters the log luminance held at least at its median guide: thin dark structures (letters,
+     * branches) take their surroundings' level, thin bright ones (a window's frames on a dark wall) keep their own (6 Dec 2026).
+     */
+    const val PHONE_ABOVE = HEAD + GRID + """
+layout(binding = 0) uniform sampler2D a;
+layout(binding = 1) uniform sampler2D b;
+layout(r32f, binding = 0) writeonly uniform highp image2D dst;
+uniform ivec2 size;
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= size.x || p.y >= size.y) return;
+    imageStore(dst, p, vec4(max(texelFetch(a, p, 0).r, texelFetch(b, p, 0).r)));
+}
+"""
+
+    /**
      * D53: a guided filter's products – the guide times the filtered picture, and the guide squared – for their box means: the median and the log
      * luminance for the curve's base, the log luminance and the lift for evening the lift out.
      */
@@ -926,7 +960,7 @@ void main() {
 
     /** The phone's look's programs, compiled with the warm-up (it develops without a photo of the phone). */
     val PHONE_PROGRAMS: List<String> get() = listOf(
-        PHONE_LOG, PHONE_MEDIAN, PHONE_PRODUCTS, PHONE_CROSS, FLATNESS, PHONE_LIFT, PHONE_CURVE, PHONE_APPLY, DETAIL_LIGHTNESS, DETAIL_SQUARE, DETAIL_COLLAPSE, DETAIL_FINISH, pyrDown("r32f"), boxDirect("r32f"), boxRows("r32f"), boxColumns("r32f"),
+        PHONE_LOG, PHONE_MEDIAN, PHONE_ABOVE, PHONE_PRODUCTS, PHONE_CROSS, FLATNESS, PHONE_LIFT, PHONE_CURVE, PHONE_APPLY, DETAIL_LIGHTNESS, DETAIL_SQUARE, DETAIL_COLLAPSE, DETAIL_FINISH, pyrDown("r32f"), boxDirect("r32f"), boxRows("r32f"), boxColumns("r32f"),
         GAIN_FROM_SCENE, DOWN_MEAN_SINGLE,
     )
 
@@ -1104,12 +1138,16 @@ void main() {
 }
 """
 
-    /** The new lightness (0–100) back into the picture: each channel's linear value times the luminance's change, sRGB-encoded. */
-    const val DETAIL_FINISH = HEAD + GRID + """
+    /**
+     * The new lightness (0–100) back into the picture: each channel's linear value times the luminance's change, sRGB-encoded. A saturated color is
+     * darkened at most to [keep] × its saturation² of its own luminance (a neon's red beside its white core went black).
+     */
+    const val DETAIL_FINISH = HEAD + GRID + SATURATION + """
 layout(binding = 0) uniform sampler2D display;
 layout(binding = 1) uniform sampler2D lightness;
 layout(rgba32f, binding = 0) writeonly uniform highp image2D dst;
 uniform ivec2 size;
+uniform float keep;
 void main() {
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
     if (p.x >= size.x || p.y >= size.y) return;
@@ -1118,7 +1156,9 @@ void main() {
     float target = fy > 0.206893 ? fy * fy * fy : (fy - 16.0 / 116.0) / 7.787;
     vec3 c = clamp(texelFetch(display, p, 0).rgb, 0.0, 1.0);
     vec3 lin = vec3(linearFromSrgb(c.r), linearFromSrgb(c.g), linearFromSrgb(c.b));
-    vec3 out3 = lin * (target / max(dot(lin, LUMA), 1e-6));
+    float y = max(dot(lin, LUMA), 1e-6);
+    target = max(target, keep * saturatedShare(lin / y) * y);
+    vec3 out3 = lin * (target / y);
     imageStore(dst, p, vec4(srgb(out3.r), srgb(out3.g), srgb(out3.b), 1.0));
 }
 """
@@ -1156,9 +1196,10 @@ uniform float noiseO;
 uniform float frames;
 uniform int fromAlpha;
 uniform ivec2 size;
-// The frames each place really averaged: the Wronski merge's count, carried in the picture's alpha through the warp, else the series' frames
+// The frames each place really averaged: the Wronski merge's count (or a single frame's, SHADE_ALPHA), carried in the picture's alpha through the
+// warp, else the series' frames. Scaled for the lens shading (WIDE_COLOR, SHADE_ALPHA), so it can be under 1 at the borders
 float averagedAt(ivec2 p) {
-    return fromAlpha != 0 ? max(texelFetch(rgb, p, 0).a, 1.0) : frames;
+    return fromAlpha != 0 ? max(texelFetch(rgb, p, 0).a, 1e-3) : frames;
 }
 void main() {
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
@@ -1369,19 +1410,43 @@ void main() {
 """
 
     /**
-     * The finished picture: the half-size color up-sampled (OpenCV's bilinear resize, pixel centers), saturated, times the sharpened luma (less where
-     * noisy); then the hue curve in CIELAB (OpenCV's sRGB D65 conversion); 0..1.
+     * Each pixel's own color for [FINISH]: each channel's ratio to the display luma (the chroma steps' ratio, at full size), red and blue as two half
+     * floats in one 32-bit texel – green follows from them, the ratios' luma being 1 (half the memory of RGBA16F at the finishing's peak).
      */
-    const val FINISH = HEAD + GRID + """
+    const val OWN_COLOR = HEAD + GRID + """
+layout(binding = 0) uniform sampler2D display;
+layout(r32ui, binding = 0) writeonly uniform highp uimage2D dst;
+uniform ivec2 size;
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= size.x || p.y >= size.y) return;
+    vec3 c = texelFetch(display, p, 0).rgb;
+    vec3 q = c / max(dot(c, LUMA), 1e-4);
+    imageStore(dst, p, uvec4(packHalf2x16(q.rb), 0u, 0u, 0u));
+}
+"""
+
+    /**
+     * The finished picture: the half-size color up-sampled (OpenCV's bilinear resize, pixel centers) – the pixel's own color ([OWN_COLOR]) where they
+     * differ by a whole hue beyond the noise (a neon's red beside its white core: the up-sampled white at the red's low luma was a dark outline) –
+     * saturated, times the sharpened luma (less where noisy; a saturated color darkened at most to [keep] × its saturation² of its luma); then the hue
+     * curve in CIELAB (OpenCV's sRGB D65 conversion); 0..1.
+     */
+    const val FINISH = HEAD + GRID + SATURATION + """
 layout(binding = 0) uniform sampler2D ratio;
 layout(binding = 1) uniform sampler2D luma;
 layout(binding = 2) uniform sampler2D blurred;
 layout(binding = 3) uniform sampler2D noise4;
+layout(binding = 4) uniform highp usampler2D ownColor;
 layout(rgba32f, binding = 0) writeonly uniform highp image2D dst;
 uniform ivec2 size;
 uniform ivec2 halfSize;
 uniform float saturation;
 uniform float sharpen;
+uniform float ownFrom;
+uniform float ownSpan;
+uniform float ownByNoise;
+uniform float keep;
 uniform int hueCount;
 uniform float hueAt[16];
 uniform float hueTurn[16];
@@ -1430,11 +1495,19 @@ vec3 turnHues(vec3 c) {
 void main() {
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
     if (p.x >= size.x || p.y >= size.y) return;
-    vec3 r = max(1.0 + (ratioAt(p) - 1.0) * saturation, vec3(0.0));
+    float noise = texelFetch(noise4, p, 0).r;
+    vec3 half3 = ratioAt(p);
+    vec2 rb = unpackHalf2x16(texelFetch(ownColor, p, 0).r);
+    vec3 own = vec3(rb.x, max((1.0 - LUMA.r * rb.x - LUMA.b * rb.y) / LUMA.g, 0.0), rb.y);
+    vec3 apart3 = abs(own - half3);
+    float apart = max(apart3.r, max(apart3.g, apart3.b));
+    half3 += clamp((apart - (ownFrom + ownByNoise * noise)) / ownSpan, 0.0, 1.0) * (own - half3);
+    vec3 r = max(1.0 + (half3 - 1.0) * saturation, vec3(0.0));
     float y = texelFetch(luma, p, 0).r;
-    float n = texelFetch(noise4, p, 0).r / 0.05;
+    float n = noise / 0.05;
     float amount = sharpen / (1.0 + n * n);
     float sharp = max(y + amount * (y - texelFetch(blurred, p, 0).r), 0.0);
+    sharp = max(sharp, keep * saturatedShare(r) * y);
     vec3 c = clamp(r * sharp, 0.0, 1.0);
     if (hueCount > 1) c = turnHues(c);
     imageStore(dst, p, vec4(c, 1.0));
@@ -2109,6 +2182,318 @@ void main() {
         out4[position] = min(v[(py + 1) * 4 + px + 1] * gain * own, gain * mix(own, smallest, white));
     }
     imageStore(dst, ivec2(q.x, q.y + row), out4);
+}
+"""
+
+    /**
+     * The median of a 5 × 5 neighborhood of two values at once ([FLAT_OFF], [WIDE_COLOR_FIRST], [WIDE_COLOR]): v[0..24] the samples, v[25..31] padding
+     * (three below everything, four above), the median at v[15] after Batcher's odd-even merge sort of 32 cut to what reaches it – 126 exchanges,
+     * checked on every one of the 2²⁵ zero-one inputs (the zero-one principle) and against NumPy's median.
+     */
+    private const val MEDIAN25 = """
+void order(inout vec2 a, inout vec2 b) {
+    vec2 low = min(a, b);
+    b = max(a, b);
+    a = low;
+}
+vec2 median25(vec2 v[32]) {
+    for (int i = 25; i < 28; i++) v[i] = vec2(-1e30);
+    for (int i = 28; i < 32; i++) v[i] = vec2(1e30);
+    order(v[0], v[1]);
+    order(v[2], v[3]);
+    order(v[0], v[2]);
+    order(v[1], v[3]);
+    order(v[1], v[2]);
+    order(v[4], v[5]);
+    order(v[6], v[7]);
+    order(v[4], v[6]);
+    order(v[5], v[7]);
+    order(v[5], v[6]);
+    order(v[0], v[4]);
+    order(v[2], v[6]);
+    order(v[2], v[4]);
+    order(v[1], v[5]);
+    order(v[3], v[7]);
+    order(v[3], v[5]);
+    order(v[1], v[2]);
+    order(v[3], v[4]);
+    order(v[5], v[6]);
+    order(v[8], v[9]);
+    order(v[10], v[11]);
+    order(v[8], v[10]);
+    order(v[9], v[11]);
+    order(v[9], v[10]);
+    order(v[12], v[13]);
+    order(v[14], v[15]);
+    order(v[12], v[14]);
+    order(v[13], v[15]);
+    order(v[13], v[14]);
+    order(v[8], v[12]);
+    order(v[10], v[14]);
+    order(v[10], v[12]);
+    order(v[9], v[13]);
+    order(v[11], v[15]);
+    order(v[11], v[13]);
+    order(v[9], v[10]);
+    order(v[11], v[12]);
+    order(v[13], v[14]);
+    order(v[0], v[8]);
+    order(v[4], v[12]);
+    order(v[4], v[8]);
+    order(v[2], v[10]);
+    order(v[6], v[14]);
+    order(v[6], v[10]);
+    order(v[2], v[4]);
+    order(v[6], v[8]);
+    order(v[10], v[12]);
+    order(v[1], v[9]);
+    order(v[5], v[13]);
+    order(v[5], v[9]);
+    order(v[3], v[11]);
+    order(v[7], v[15]);
+    order(v[7], v[11]);
+    order(v[3], v[5]);
+    order(v[7], v[9]);
+    order(v[11], v[13]);
+    order(v[1], v[2]);
+    order(v[3], v[4]);
+    order(v[5], v[6]);
+    order(v[7], v[8]);
+    order(v[9], v[10]);
+    order(v[11], v[12]);
+    order(v[13], v[14]);
+    order(v[16], v[17]);
+    order(v[18], v[19]);
+    order(v[16], v[18]);
+    order(v[17], v[19]);
+    order(v[17], v[18]);
+    order(v[20], v[21]);
+    order(v[22], v[23]);
+    order(v[20], v[22]);
+    order(v[21], v[23]);
+    order(v[21], v[22]);
+    order(v[16], v[20]);
+    order(v[18], v[22]);
+    order(v[18], v[20]);
+    order(v[17], v[21]);
+    order(v[19], v[23]);
+    order(v[19], v[21]);
+    order(v[17], v[18]);
+    order(v[19], v[20]);
+    order(v[21], v[22]);
+    order(v[24], v[25]);
+    order(v[25], v[27]);
+    order(v[16], v[24]);
+    order(v[20], v[24]);
+    order(v[18], v[26]);
+    order(v[22], v[26]);
+    order(v[22], v[24]);
+    order(v[17], v[25]);
+    order(v[21], v[25]);
+    order(v[19], v[27]);
+    order(v[23], v[27]);
+    order(v[19], v[21]);
+    order(v[23], v[25]);
+    order(v[19], v[20]);
+    order(v[21], v[22]);
+    order(v[23], v[24]);
+    order(v[25], v[26]);
+    order(v[0], v[16]);
+    order(v[8], v[24]);
+    order(v[8], v[16]);
+    order(v[4], v[20]);
+    order(v[12], v[20]);
+    order(v[12], v[16]);
+    order(v[2], v[18]);
+    order(v[10], v[26]);
+    order(v[10], v[18]);
+    order(v[6], v[22]);
+    order(v[14], v[22]);
+    order(v[14], v[18]);
+    order(v[14], v[16]);
+    order(v[1], v[17]);
+    order(v[9], v[25]);
+    order(v[9], v[17]);
+    order(v[5], v[21]);
+    order(v[13], v[21]);
+    order(v[13], v[17]);
+    order(v[3], v[19]);
+    order(v[11], v[27]);
+    order(v[11], v[19]);
+    order(v[7], v[23]);
+    order(v[15], v[23]);
+    order(v[15], v[19]);
+    order(v[15], v[17]);
+    order(v[15], v[16]);
+    return v[15];
+}
+"""
+
+    /** The merge's colors as two log ratios (log R/G, log B/G), each channel held at the floor (2⁻¹⁴) – [FALSE_COLOR]'s and the wide median's. */
+    private const val COLOR_OF = """
+const float FLOOR = 6.103515625e-05;
+vec2 colorOf(vec3 c) {
+    c = max(c, vec3(FLOOR));
+    return vec2(log(c.r / c.g), log(c.b / c.g));
+}
+vec4 withColor(float y, vec2 m, float alpha) {
+    float g = y / (LUMA.r * exp(m.x) + LUMA.g + LUMA.b * exp(m.y));
+    return vec4(g * exp(m.x), g, g * exp(m.y), alpha);
+}
+"""
+
+    /**
+     * The lens shading map for the noise ([FLAT_OFF], [WIDE_COLOR]: always sampler 1) and the picture's [size], which [SHADING_GAIN] reads; and
+     * the sensor's noise profile.
+     */
+    private const val SHADE_UNIFORMS = """
+layout(binding = 1) uniform sampler2D shading;
+uniform int hasShading;
+uniform ivec2 mapSize;
+uniform ivec2 size;
+uniform float noiseS;
+uniform float noiseO;
+"""
+
+    /**
+     * A pixel's lens shading gain (the mean of its four 2 × 2 positions') and the variance of its shaded level: the gain multiplied the raw sample
+     * and its noise, which the sensor's profile at the shaded level doesn't say – up to 3.6 at the corners, where the noise had been taken as
+     * 1.9–3.6 times smaller (6 Dec 2026: the borders kept their noise and color specks).
+     */
+    private const val SHADE_AT = """
+float shadeAt(ivec2 p) {
+    if (hasShading == 0) return 1.0;
+    return 0.25 * (gainAt(0, p) + gainAt(1, p) + gainAt(2, p) + gainAt(3, p));
+}
+float varianceAt(float level, float shade) {
+    return max(shade * noiseS * level + shade * shade * noiseO, 0.0);
+}
+"""
+
+    /**
+     * A single frame's alpha as the merge's (6 Dec 2026): [frames] scaled so that [TONE_OUT]'s noise profile at the level gives the shaded variance
+     * ([SHADE_AT]) – the borders' noise counted with the lens shading's gain on every path, as the prototype's development.
+     */
+    const val SHADE_ALPHA = HEAD + GRID + SHADE_UNIFORMS + SHADING_GAIN + SHADE_AT + """
+layout(binding = 0) uniform sampler2D src;
+layout(rgba16f, binding = 0) writeonly uniform highp image2D dst;
+uniform float frames;
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= size.x || p.y >= size.y) return;
+    vec4 own = texelFetch(src, p, 0);
+    float level = max(dot(own.rgb, LUMA), 1e-5);
+    float plain = max(noiseS * level + noiseO, 1e-20);
+    imageStore(dst, p, vec4(own.rgb, max(frames, 1.0) * plain / max(varianceAt(level, shadeAt(p)), 1e-20)));
+}
+"""
+
+    /**
+     * The chroma noise's blobs (6 Dec 2026, the owner: yellowish "peas" on a dark floor – the merge leaves blobs of color 2–3 pixels across that the
+     * 3 × 3 median keeps): where the luminance is flat, their colors take a 5 × 5 median twice. First how far each pixel's log luminance lies from its
+     * 5 × 5 median, in its noise's standard deviations (the sensor's [noiseS]·level + [noiseO] over the frames averaged, the alpha); a blob of color
+     * with no step of light is noise, real small colored things have one. The prototype's `falsecolor.suppress` "m3x2f".
+     */
+    const val FLAT_OFF = HEAD + GRID + MEDIAN25 + SHADE_UNIFORMS + SHADING_GAIN + SHADE_AT + """
+layout(binding = 0) uniform sampler2D src;
+layout(r32f, binding = 0) writeonly uniform highp image2D dst;
+float logLevel(ivec2 q) {
+    return log(max(dot(texelFetch(src, clamp(q, ivec2(0), size - 1), 0).rgb, LUMA), 1e-5));
+}
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= size.x || p.y >= size.y) return;
+    vec2 v[32];
+    for (int dy = -2; dy <= 2; dy++) for (int dx = -2; dx <= 2; dx++) v[(dy + 2) * 5 + dx + 2] = vec2(logLevel(p + ivec2(dx, dy)));
+    vec4 own = texelFetch(src, p, 0);
+    float level = max(dot(own.rgb, LUMA), 1e-5);
+    float sigma = max(sqrt(varianceAt(level, shadeAt(p)) / max(own.a, 1.0)) / level, 1e-6);
+    imageStore(dst, p, vec4(abs(log(level) - median25(v).x) / sigma));
+}
+"""
+
+    /** [FLAT_OFF]'s wide colors, first pass: each pixel's 5 × 5 median of the log ratios, packed as two half floats. */
+    const val WIDE_COLOR_FIRST = HEAD + GRID + MEDIAN25 + COLOR_OF + """
+layout(binding = 0) uniform sampler2D src;
+layout(r32ui, binding = 0) writeonly uniform highp uimage2D dst;
+uniform ivec2 size;
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= size.x || p.y >= size.y) return;
+    vec2 v[32];
+    for (int dy = -2; dy <= 2; dy++) for (int dx = -2; dx <= 2; dx++) {
+        v[(dy + 2) * 5 + dx + 2] = colorOf(texelFetch(src, clamp(p + ivec2(dx, dy), ivec2(0), size - 1), 0).rgb);
+    }
+    imageStore(dst, p, uvec4(packHalf2x16(median25(v))));
+}
+"""
+
+    /**
+     * [FLAT_OFF]'s wide colors, second pass and the blend: the first pass' 5 × 5 median again, mixed into the pixel's own colors by how flat the light is
+     * around it (the largest [FLAT_OFF] over 3 × 3: under [flatLow] deviations fully, over [flatHigh] not at all); the luminance and the alpha kept.
+     */
+    const val WIDE_COLOR = HEAD + GRID + MEDIAN25 + COLOR_OF + SHADE_UNIFORMS + SHADING_GAIN + SHADE_AT + """
+layout(binding = 0) uniform highp usampler2D wide;
+layout(binding = 2) uniform sampler2D src;
+layout(binding = 3) uniform sampler2D off;
+layout(rgba16f, binding = 0) writeonly uniform highp image2D dst;
+uniform float flatLow;
+uniform float flatHigh;
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= size.x || p.y >= size.y) return;
+    vec2 v[32];
+    float far = 0.0;
+    for (int dy = -2; dy <= 2; dy++) for (int dx = -2; dx <= 2; dx++) {
+        ivec2 q = clamp(p + ivec2(dx, dy), ivec2(0), size - 1);
+        v[(dy + 2) * 5 + dx + 2] = unpackHalf2x16(texelFetch(wide, q, 0).r);
+        if (abs(dx) <= 1 && abs(dy) <= 1) far = max(far, texelFetch(off, q, 0).r);
+    }
+    vec4 own = texelFetch(src, p, 0);
+    vec2 narrow = colorOf(own.rgb);
+    float flatness = clamp((flatHigh - far) / (flatHigh - flatLow), 0.0, 1.0);
+    vec2 m = narrow + flatness * (median25(v) - narrow);
+    // The frames averaged, as TONE_OUT (after the warp, without the shading map) reads the noise from them: scaled so its profile at the level
+    // gives the shaded variance
+    float level = max(dot(own.rgb, LUMA), 1e-5);
+    float plain = max(noiseS * level + noiseO, 1e-20);
+    float averaged = max(own.a, 1.0) * plain / max(varianceAt(level, shadeAt(p)), 1e-20);
+    imageStore(dst, p, withColor(dot(own.rgb, LUMA), m, averaged));
+}
+"""
+
+    /**
+     * False color at fine edges (6 Dec 2026: green, yellow and magenta between a window's white frame and its dark pane – the merge's demosaicing gives
+     * structures of 1–2 pixels colors they don't have; the lens' lateral color is under 0.1 px): each pixel's log(R/G) and log(B/G) replaced by their
+     * 3 × 3 median (the edges held; Devillard's network of 19 exchanges on both at once), its luminance and alpha (the frames averaged) kept – run twice,
+     * as dcraw's and RawTherapee's suppression; the prototype's `falsecolor.suppress` "m3x2".
+     */
+    const val FALSE_COLOR = HEAD + GRID + COLOR_OF + """
+layout(binding = 0) uniform sampler2D src;
+layout(rgba16f, binding = 0) writeonly uniform highp image2D dst;
+uniform ivec2 size;
+void order(inout vec2 a, inout vec2 b) {
+    vec2 low = min(a, b);
+    b = max(a, b);
+    a = low;
+}
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= size.x || p.y >= size.y) return;
+    vec2 v[9];
+    for (int dy = -1; dy <= 1; dy++) for (int dx = -1; dx <= 1; dx++) {
+        v[(dy + 1) * 3 + dx + 1] = colorOf(texelFetch(src, clamp(p + ivec2(dx, dy), ivec2(0), size - 1), 0).rgb);
+    }
+    order(v[1], v[2]); order(v[4], v[5]); order(v[7], v[8]);
+    order(v[0], v[1]); order(v[3], v[4]); order(v[6], v[7]);
+    order(v[1], v[2]); order(v[4], v[5]); order(v[7], v[8]);
+    order(v[0], v[3]); order(v[5], v[8]); order(v[4], v[7]);
+    order(v[3], v[6]); order(v[1], v[4]); order(v[2], v[5]);
+    order(v[4], v[7]); order(v[4], v[2]); order(v[6], v[4]);
+    order(v[4], v[2]);
+    vec4 own = texelFetch(src, p, 0);
+    // The luminance as it is (black stays black); the floor only for the color ratios
+    imageStore(dst, p, withColor(dot(own.rgb, LUMA), v[4], own.a));
 }
 """
 

@@ -126,7 +126,7 @@ internal class Gpu(share: Gpu? = null, private val cache: File? = null) : AutoCl
 
     private fun bytesPerPixel(format: Int) = when (format) {
         GLES30.GL_R16UI -> 2
-        GLES30.GL_R32F, GLES30.GL_RGBA8 -> 4
+        GLES30.GL_R32F, GLES30.GL_R32UI, GLES30.GL_RGBA8 -> 4
         GLES30.GL_RGBA16F -> 8
         else -> 16
     }
