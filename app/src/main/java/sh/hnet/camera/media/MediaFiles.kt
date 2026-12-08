@@ -432,6 +432,21 @@ class MediaFiles(private val context: Context) {
      * Before a burst's frame put aside by an ended process is saved: whether it is in the gallery already (saved, its file not yet deleted when the process
      * ended), and its pending entry from a write cut off removed (the name would be taken).
      */
+    /**
+     * D56: the app's own photo named [name] in `DCIM/Camera` (not pending), if there is one: the camera's photo saved for a stored series whose address
+     * the process didn't keep before it ended.
+     */
+    suspend fun ownPhoto(name: String): Uri? = withContext(Dispatchers.IO) {
+        val collection = MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+        runCatching {
+            val args = Bundle().apply {
+                putString(ContentResolver.QUERY_ARG_SQL_SELECTION, "${MediaStore.MediaColumns.RELATIVE_PATH} = ? AND ${MediaStore.MediaColumns.DISPLAY_NAME} = ?")
+                putStringArray(ContentResolver.QUERY_ARG_SQL_SELECTION_ARGS, arrayOf("$CAMERA_DIR/", name))
+            }
+            resolver.query(collection, arrayOf(MediaStore.MediaColumns._ID), args, null)?.use { c -> if (c.moveToFirst()) ContentUris.withAppendedId(collection, c.getLong(0)) else null }
+        }.getOrNull()
+    }
+
     suspend fun burstFrameSaved(name: String): Boolean = withContext(Dispatchers.IO) {
         val collection = MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
         fun ids(pending: Boolean): List<Long> = runCatching {

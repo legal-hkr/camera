@@ -26,11 +26,18 @@ import android.hardware.camera2.params.SessionConfiguration
 import android.hardware.camera2.params.StreamConfigurationMap
 import android.media.Image
 import android.os.Build
+import android.os.StatFs
 import android.os.SystemClock
 import android.util.Range
 import android.util.Size
 import android.view.Surface
+import androidx.core.content.edit
+import androidx.core.graphics.createBitmap
+import androidx.exifinterface.media.ExifInterface
 import java.io.ByteArrayInputStream
+import java.io.File
+import java.io.FileOutputStream
+import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.channels.Channels
@@ -43,7 +50,10 @@ import kotlin.math.pow
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
@@ -53,9 +63,6 @@ import kotlinx.serialization.json.add
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
-import androidx.core.content.edit
-import androidx.core.graphics.createBitmap
-import androidx.exifinterface.media.ExifInterface
 import sh.hnet.camera.capabilities.Names
 import sh.hnet.camera.capabilities.area
 import sh.hnet.camera.capabilities.jsonOf
@@ -78,6 +85,9 @@ class Lens(val id: String, val physical: Boolean, val zoom: Float, val chars: Ca
  */
 class QualityTests(context: Context, private val preview: PreviewHost) {
 
+    // Where the series-to-disk test writes its frames (the app's own series would wait there, D56)
+    private val seriesDir = File(context.noBackupFilesDir, "series_test")
+
     private val manager = context.getSystemService(CameraManager::class.java)
     private val sensors = context.getSystemService(SensorManager::class.java)
     private val resolver = context.contentResolver
@@ -90,7 +100,157 @@ class QualityTests(context: Context, private val preview: PreviewHost) {
         LiveTest("compare", R.string.title_test_compare, inRunAll = false) { compare(it) },
         LiveTest("process", R.string.title_test_process, inRunAll = false) { process(it) },
         LiveTest("macro", R.string.title_test_macro, inRunAll = false) { macro(it) },
+        LiveTest("series_disk", R.string.title_test_series_disk, inRunAll = false) { seriesDisk(it) },
     )
+
+    /**
+     * D56: can a photo's series of 8 RAW frames go to the app's private storage as it is taken (about 200 MB in about 0.3 s), without frames lost or the
+     * camera slowed? Three series one right after another (photos in quick succession) with each frame written straight from the camera's buffer on another
+     * thread, against one series without writing; the frames' intervals, buffers lost, write and read speeds, the time to make it durable, free space.
+     * The files are deleted at the end.
+     */
+    private suspend fun seriesDisk(id: String): JsonObject {
+        val chars = chars(id)
+        val lens = lenses(id).minBy { abs(ln(it.zoom)) }
+        val size = largest(lens.chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP), ImageFormat.RAW_SENSOR) ?: return buildJsonObject { put("skipped", "no RAW_SENSOR") }
+        val frames = 8
+        val surface = preview.surface(previewSize(map(chars)))
+        seriesDir.deleteRecursively()
+        seriesDir.mkdirs()
+        val freeBefore = StatFs(seriesDir.path).availableBytes
+        return try {
+            manager.withCamera(id) { device, thread ->
+                ImageQueue(imageReader(size.width, size.height, ImageFormat.RAW_SENSOR, frames + 2), thread).use { queue ->
+                    val raw = OutputConfiguration(queue.reader.surface).apply { if (lens.physical) setPhysicalCameraId(lens.id) }
+                    val outputs = listOf(OutputConfiguration(surface), raw)
+                    if (supported(device.id, outputs) != true) return@withCamera buildJsonObject { put("skipped", "session not confirmed") }
+                    val session = device.session(outputs, thread)
+                    try {
+                        val watch = ResultWatch()
+                        device.repeating(session, thread, listOf(surface), callback = watch) { set(CaptureRequest.CONTROL_ZOOM_RATIO, 1f) }
+                        delay(2000)
+                        val metered = watch.result ?: error("no preview result to meter from")
+                        val exposure = metered.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: error("no exposure time in the preview result")
+                        val iso = metered.get(CaptureResult.SENSOR_SENSITIVITY) ?: error("no sensitivity in the preview result")
+                        buildJsonObject {
+                            put("lens", lens.id)
+                            put("size", sizeText(size))
+                            put("exposureMs", exposure / 1e6)
+                            put("iso", iso)
+                            put("freeBeforeMB", freeBefore / 1e6)
+                            put("withoutWriting", seriesToDisk(device, session, thread, surface, queue, frames, exposure, iso, write = null))
+                            val written = ArrayList<File>()
+                            put("series", buildJsonArray {
+                                for (n in 1..3) add(seriesToDisk(device, session, thread, surface, queue, frames, exposure, iso, write = File(seriesDir, "s$n").also { it.mkdirs(); written += it }))
+                            })
+                            put("freeAfterMB", StatFs(seriesDir.path).availableBytes / 1e6)
+                            // Reading a series back as its development would (into one direct buffer per frame)
+                            put("readBack", buildJsonArray {
+                                for (dir in written) add(withContext(Dispatchers.IO) {
+                                    val files = dir.listFiles()!!.sortedBy { it.name }
+                                    val start = SystemClock.elapsedRealtimeNanos()
+                                    var bytes = 0L
+                                    for (f in files) {
+                                        RandomAccessFile(f, "r").use { r ->
+                                            val buffer = ByteBuffer.allocateDirect(r.length().toInt())
+                                            while (buffer.hasRemaining()) if (r.channel.read(buffer) < 0) break
+                                            bytes += buffer.position()
+                                        }
+                                    }
+                                    val ms = (SystemClock.elapsedRealtimeNanos() - start) / 1e6
+                                    buildJsonObject { put("frames", files.size); put("MB", bytes / 1e6); put("ms", ms); put("MBps", bytes / 1e3 / ms) }
+                                })
+                            })
+                        }
+                    } finally {
+                        session.close()
+                    }
+                }
+            }
+        } finally {
+            seriesDir.deleteRecursively()
+        }
+    }
+
+    /** One series of [frames] RAW frames; each frame written to [write] (a folder) as it comes, on another thread, or only closed (null). */
+    private suspend fun seriesToDisk(
+        device: CameraDevice, session: CameraCaptureSession, thread: CameraThread, surface: Surface, queue: ImageQueue, frames: Int, exposure: Long, iso: Int, write: File?,
+    ): JsonObject = coroutineScope {
+        queue.drain().forEach { it.close() }
+        val lost = AtomicInteger()
+        val requests = List(frames) {
+            device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
+                addTarget(surface)
+                addTarget(queue.reader.surface)
+                set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
+                set(CaptureRequest.SENSOR_EXPOSURE_TIME, exposure)
+                set(CaptureRequest.SENSOR_SENSITIVITY, iso)
+                set(CaptureRequest.SENSOR_FRAME_DURATION, maxOf(exposure, 33_333_333L))
+            }.build()
+        }
+        // The writer: a frame's bytes straight from the camera's buffer to its file, the image closed once written
+        val pending = Channel<Image>(Channel.UNLIMITED)
+        val writes = ArrayList<JsonObject>()
+        var syncMs = 0.0
+        val writer = launch(Dispatchers.IO) {
+            var index = 0
+            for (image in pending) {
+                image.use {
+                    index++
+                    val start = SystemClock.elapsedRealtimeNanos()
+                    val buffer = it.planes[0].buffer
+                    val bytes = buffer.remaining()
+                    if (write != null) FileOutputStream(File(write, String.format(Locale.ROOT, "f%02d.raw", index))).use { out ->
+                        while (buffer.hasRemaining()) out.channel.write(buffer)
+                    }
+                    writes += buildJsonObject {
+                        put("timestampNs", it.timestamp)
+                        put("writeMs", (SystemClock.elapsedRealtimeNanos() - start) / 1e6)
+                        put("MB", bytes / 1e6)
+                    }
+                }
+            }
+            if (write != null) {
+                // Durable: every frame's file forced to the storage (what a series surviving a crash needs)
+                val start = SystemClock.elapsedRealtimeNanos()
+                write.listFiles()?.forEach { f -> RandomAccessFile(f, "rw").use { r -> r.channel.force(true) } }
+                syncMs = (SystemClock.elapsedRealtimeNanos() - start) / 1e6
+            }
+        }
+        val arrivals = ArrayList<Long>()
+        val begin = SystemClock.elapsedRealtimeNanos()
+        session.captureBurstRequests(requests, thread.executor, object : CameraCaptureSession.CaptureCallback() {
+            override fun onCaptureBufferLost(session: CameraCaptureSession, request: CaptureRequest, target: Surface, frameNumber: Long) {
+                if (target == queue.reader.surface) lost.incrementAndGet()
+            }
+        })
+        repeat(frames) {
+            val image = withTimeoutOrNull(10_000) { queue.next(11_000) } ?: return@repeat
+            arrivals += SystemClock.elapsedRealtimeNanos()
+            pending.send(image)
+        }
+        val captured = SystemClock.elapsedRealtimeNanos()
+        pending.close()
+        writer.join()
+        val done = SystemClock.elapsedRealtimeNanos()
+        val stamps = writes.map { (it["timestampNs"] as JsonPrimitive).content.toLong() }
+        val intervals = stamps.zipWithNext { a, b -> (b - a) / 1e6 }
+        val totalMB = writes.sumOf { (it["MB"] as JsonPrimitive).content.toDouble() }
+        buildJsonObject {
+            put("frames", writes.size)
+            put("buffersLost", lost.get())
+            put("frameIntervalsMs", buildJsonArray { intervals.forEach { add(JsonPrimitive(Math.round(it * 10) / 10.0)) } })
+            put("firstFrameAfterMs", ((arrivals.firstOrNull() ?: begin) - begin) / 1e6)
+            put("allFramesAfterMs", (captured - begin) / 1e6)
+            put("allWrittenAfterMs", (done - begin) / 1e6)
+            if (write != null) {
+                put("MB", totalMB)
+                put("writeMBps", totalMB * 1e3 / writes.sumOf { (it["writeMs"] as JsonPrimitive).content.toDouble() }.coerceAtLeast(1e-3))
+                put("syncMs", syncMs)
+                put("writes", buildJsonArray { writes.forEach { add(it) } })
+            }
+        }
+    }
 
     /**
      * Macro (D8): does the logical camera switch to the ultrawide by itself when the subject is too close for the main lens at 1×? The phone is held about 5 cm

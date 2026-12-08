@@ -302,5 +302,5 @@
     <string name="value_shutter_seconds">%1$s s</string>
     <!-- Photo's own processing: the foreground service's notification while photos are developed -->
     <string name="channel_processing">Przetwarzanie zdjęć</string>
-    <string name="msg_processing">Wywoływanie zdjęć</string>
+    <string name="msg_processing_count">Wywoływanie zdjęć: %1$d</string>
 </resources>

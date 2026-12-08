@@ -3,7 +3,6 @@ package sh.hnet.camera.ui.viewfinder
 import android.app.Application
 import android.content.Intent
 import android.graphics.Bitmap
-import android.graphics.Matrix
 import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
@@ -28,9 +27,9 @@ import kotlin.math.ln
 import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.ReceiveChannel
@@ -94,7 +93,9 @@ import sh.hnet.camera.capabilities.model.ZoomScale
 import sh.hnet.camera.media.BurstFiles
 import sh.hnet.camera.media.LastShot
 import sh.hnet.camera.media.LocationTracker
+import sh.hnet.camera.camera.MotionClip
 import sh.hnet.camera.media.MediaFiles
+import sh.hnet.camera.media.PhotoProcessor
 
 /**
  * The viewfinder's own state. What isn't remembered starts the same way every time (back camera, Photo, 1×, flash and timer off; SPEC §17.5); what is
@@ -134,12 +135,8 @@ data class ViewfinderUi(
     val steadying: Boolean = false,
     /** The Night photo gathering its frames: the extension's progress (0–1) on the shutter; null when it gives none. */
     val gatherProgress: Float? = null,
-    /** The newest photo being put together (Night's, or a series of Photo's own processing): its progress (0–1) at the thumbnail; null when it gives none. */
-    val processProgress: Float? = null,
     /** Night photos being put together after their frames were gathered (SPEC §8.2): with [seriesQueued], the queue at the thumbnail. */
     val processing: Int = 0,
-    /** The newest series being developed: a copy of the live picture in the thumbnail until its photo is saved (D25). */
-    val pendingThumbnail: Bitmap? = null,
     /** The scene has been dark for a while in Photo: the "Night mode" suggestion (SPEC §9.1). */
     val nightSuggested: Boolean = false,
     val settings: CameraSettings = CameraSettings(),
@@ -316,6 +313,15 @@ class ViewfinderViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             engineState.first { it.processing }
             application.appScope.launch { application.processor.warmUp() }
+        }
+        // The queue's photos saved in the background: the room left follows; one lost is said
+        viewModelScope.launch {
+            application.processor.events.collect { event ->
+                when (event) {
+                    PhotoProcessor.Event.SAVED -> phone.refreshStorage()
+                    PhotoProcessor.Event.LOST -> _photoLost.tryEmit(Unit)
+                }
+            }
         }
     }
 
@@ -1288,7 +1294,6 @@ class ViewfinderViewModel(app: Application) : AndroidViewModel(app) {
                 return@launch
             }
             val target = media.newVideo(System.currentTimeMillis()) ?: return@launch
-            withContext(Dispatchers.Main) { dropPendingThumbnail() }
             engine.startRecording(target, rotation, place?.let { it.latitude to it.longitude })
         }
     }
@@ -1352,7 +1357,6 @@ class ViewfinderViewModel(app: Application) : AndroidViewModel(app) {
      */
     fun shutterHeld(): Boolean {
         if (_review.value != null) return false
-        dropPendingThumbnail()
         held = true
         // A change waiting for its frozen frame first (the burst would go to the old session); let go meanwhile, nothing starts
         freezing?.let { job ->
@@ -1529,8 +1533,6 @@ class ViewfinderViewModel(app: Application) : AndroidViewModel(app) {
         val ui = _ui.value
         val place = placeNow()
         val front = camera?.front == true
-        val id = ++nightShots
-        dropPendingThumbnail()
         _ui.update { it.copy(nightGathering = true, gatherProgress = null, nightSuggested = false) }
         application.appScope.launch {
             shots.withLock {
@@ -1542,19 +1544,18 @@ class ViewfinderViewModel(app: Application) : AndroidViewModel(app) {
                     _ui.update { it.copy(nightGathering = false) }
                     return@withLock
                 }
-                // The progress on the shutter while this photo gathers, then at the thumbnail while it is the newest one put together
+                // The progress on the shutter while this photo gathers (the thumbnail shows only how many are being put together)
                 // Read by the progress collector on another thread
                 val gathering = AtomicBoolean(true)
                 val progress = launch {
                     shot.progress.collect { value ->
                         val share = value / 100f
-                        _ui.update { if (gathering.get()) it.copy(gatherProgress = share) else if (newestNight == id) it.copy(processProgress = share) else it }
+                        _ui.update { if (gathering.get()) it.copy(gatherProgress = share) else it }
                     }
                 }
                 shot.gathered.await()
                 gathering.set(false)
-                newestNight = id
-                _ui.update { it.copy(nightGathering = false, gatherProgress = null, processProgress = null, processing = it.processing + 1) }
+                _ui.update { it.copy(nightGathering = false, gatherProgress = null, processing = it.processing + 1) }
                 // A change put off by the gathering
                 withContext(Dispatchers.Main) { if (configureLater) configure() }
                 // Put together and saved outside the lock: the next Night photo may start meanwhile. Waited for even when the extension didn't say its frames
@@ -1569,7 +1570,7 @@ class ViewfinderViewModel(app: Application) : AndroidViewModel(app) {
                         }
                     } finally {
                         progress.cancel()
-                        _ui.update { it.copy(processing = (it.processing - 1).coerceAtLeast(0), processProgress = if (newestNight == id) null else it.processProgress) }
+                        _ui.update { it.copy(processing = (it.processing - 1).coerceAtLeast(0)) }
                         // The postview stays a moment once the photo is out, then the thumbnail has it (SPEC §9.2)
                         delay(POSTVIEW_HOLD_MS)
                         if (_ui.value.processing == 0 && !_ui.value.nightGathering) engine.clearPostview()
@@ -1578,54 +1579,6 @@ class ViewfinderViewModel(app: Application) : AndroidViewModel(app) {
             }
         }
     }
-
-    /** A newer shot than the series being developed (a photo, Night's, a burst, a video): the thumbnail is about it, the queue's count stays. */
-    private fun dropPendingThumbnail() {
-        if (newestSeries == 0L) return
-        newestSeries = 0L
-        _ui.update { it.copy(pendingThumbnail = null, processProgress = null) }
-    }
-
-    /** Photo's series taken, and the newest one being developed (whose progress and live picture the thumbnail shows). */
-    private var seriesShots = 0L
-
-    @Volatile
-    private var newestSeries = 0L
-
-    /**
-     * The live picture as the photo will lie (its EXIF's turn [orientation], [mirror]ed where the photo is), small: the thumbnail while the photo is
-     * developed (D25). Null when the surface gives no copy.
-     */
-    private suspend fun livePicture(orientation: Int, mirror: Boolean, front: Boolean): Bitmap? {
-        val surface = withContext(Dispatchers.Main) { surface?.takeIf { it.isValid } } ?: return null
-        val sensor = camera?.sensorOrientation ?: 0
-        val copy = withTimeoutOrNull(FREEZE_WAIT_MS) {
-            suspendCancellableCoroutine<Bitmap?> { cont -> FrozenFrame.copy(surface, application.mainExecutor) { cont.resume(it) { _, bitmap, _ -> bitmap?.recycle() } } }
-        } ?: return null
-        return try {
-            // The copy lies as the sensor does (sideways), or already as the screen shows it (turned, and mirrored for the front camera)
-            val sideways = copy.width > copy.height
-            val turn = if (sideways) orientation else Math.floorMod(orientation - sensor, 360)
-            val flip = if (sideways) mirror else front && !mirror
-            val scale = PENDING_THUMBNAIL_PX.toFloat() / maxOf(copy.width, copy.height)
-            val matrix = Matrix().apply {
-                postScale(scale, scale)
-                postRotate(turn.toFloat())
-                if (flip) postScale(-1f, 1f)
-            }
-            Bitmap.createBitmap(copy, 0, 0, copy.width, copy.height, matrix, true)
-        } catch (e: Exception) {
-            null
-        } finally {
-            copy.recycle()
-        }
-    }
-
-    /** Night photos asked for, and the newest one being put together (whose progress the thumbnail shows). */
-    private var nightShots = 0L
-
-    @Volatile
-    private var newestNight = 0L
 
     /** The engine's session is this viewfinder's mode and camera (after a switch it may still be the last one's for a moment). */
     val sessionMatches: Boolean
@@ -1756,11 +1709,7 @@ class ViewfinderViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 // The camera's own photo after all (the lens, the flash, no frame came): the series' place in the queue goes
                 val series = photo.series?.let { taken -> sink?.let { taken to it } }
-                if (series == null) {
-                    sink?.close()
-                    // A newer photo than the series being developed: the thumbnail is about it (the queue's count stays, without the older one's progress)
-                    dropPendingThumbnail()
-                }
+                if (series == null) sink?.close()
                 // Pro's 50 MP: the DNG alone, made from the raw image in the background (rearranged and written, a second or two); in the thumbnail once its
                 // turn is given back
                 photo.raw50?.let { shot ->
@@ -1795,73 +1744,39 @@ class ViewfinderViewModel(app: Application) : AndroidViewModel(app) {
                 val mirror = front && ui.settings.mirror
                 val wantMotion = !timed && !flashFired && !mirror && state.motion && (motionMode == MotionPhoto.ON || (motionMode == MotionPhoto.AUTO && state.analysis))
                 if (wantMotion) _ui.update { it.copy(motionWaiting = it.motionWaiting + 1) }
-                // A series: in the queue at the thumbnail, its live picture there until the photo is saved
-                val seriesId = if (series != null) ++seriesShots else 0L
+                // A series (D56): handed to the queue – the camera's photo of the moment saved at once, ours developed in the background in its place – with
+                // the motion video and a place found late as they come
                 if (series != null) {
-                    newestSeries = seriesId
-                    // The thumbnail's progress is this series' now: a Night photo still being put together no longer writes it
-                    newestNight = 0L
-                    val picture = livePicture(photo.orientation, mirror, front)
-                    _ui.update { it.copy(processProgress = 0f, pendingThumbnail = picture ?: it.pendingThumbnail) }
+                    val (taken, shot) = series
+                    val clipping = if (wantMotion) application.appScope.async { engine.motionClip(photo) } else null
+                    val kept = clipping?.let { pending ->
+                        CompletableDeferred<MotionClip?>().also { result ->
+                            application.appScope.launch {
+                                try {
+                                    val clip = pending.await()
+                                    // Automatic: the video stays only when something moved around the shot
+                                    result.complete(clip?.takeIf { motionMode == MotionPhoto.ON || analyzer.moved(photo.sensorTimeNs - MOTION_AROUND_NS, photo.sensorTimeNs + MOTION_AROUND_NS) })
+                                } catch (e: Throwable) {
+                                    Log.w(TAG, "Motion video not taken: ${e.javaClass.simpleName}")
+                                } finally {
+                                    result.complete(null)
+                                    _ui.update { it.copy(motionWaiting = it.motionWaiting - 1) }
+                                }
+                            }
+                        }
+                    }
+                    val late = if (wantPlace) application.appScope.async { withTimeoutOrNull(LATE_PLACE_MS) { location.fix.first { it != null && location.current() != null } } } else null
+                    shot.submit(taken, photo.orientation, photo.takenAt, mirror, place, kept, late)
+                    photo.raw?.close()
+                    release()
+                    return@withLock
                 }
                 application.appScope.launch {
                     // The photo is saved at once; its video is added when the 1.5 s after it are there, gathered meanwhile (the ring keeps only a few seconds)
                     var waiting = wantMotion
                     val clipping = if (wantMotion) async { engine.motionClip(photo) } else null
                     val uri = try {
-                        val saved = if (series != null) {
-                            val (taken, shot) = series
-                            try {
-                                // D50: the camera's own photo of the moment in the gallery at once (the thumbnail shows it, the queue's ring goes on
-                                // around it), replaced in place by ours once developed – or kept when the development fails
-                                // (saved meanwhile: a cut to 1:1 or 16:9 encodes it again, which the development needn't wait for)
-                                // Best effort: whatever goes wrong with it (memory for the cut), the development goes on
-                                val saving = async {
-                                    try {
-                                        taken.guide?.let { pending -> withTimeoutOrNull(PROXY_WAIT_MS) { pending.await() } }?.let { bytes ->
-                                            media.saveProxy(bytes, photo.takenAt, photo.orientation, taken.aspect, mirror, note = "hal: until own", place)
-                                        }?.also { _ui.update { if (newestSeries == seriesId) it.copy(pendingThumbnail = null) else it } }
-                                    } catch (e: CancellationException) {
-                                        throw e
-                                    } catch (e: Throwable) {
-                                        Log.w(TAG, "Camera's photo not saved first: ${e.javaClass.simpleName}")
-                                        null
-                                    }
-                                }
-                                // Developed in the queue's turn, then saved with its EXIF (the place too, where it was known at the shot)
-                                val processed = shot.develop(taken, photo.orientation, photo.takenAt, mirror) { share ->
-                                    _ui.update { if (newestSeries == seriesId) it.copy(processProgress = share) else it }
-                                }
-                                val proxy = saving.await()
-                                when {
-                                    processed == null && proxy == null -> {
-                                        _photoLost.tryEmit(Unit)
-                                        null
-                                    }
-                                    processed == null -> proxy?.also { media.addTags(it, mapOf(ExifInterface.TAG_USER_COMMENT to "hal: own failed")) }
-                                    proxy == null -> media.saveProcessed(processed.bytes, photo.takenAt, processed.exif, place)
-                                    else -> when (media.replaceProcessed(proxy, processed.bytes, processed.exif, place)) {
-                                        MediaFiles.Replaced.REPLACED -> proxy
-                                        MediaFiles.Replaced.KEPT -> proxy.also { media.addTags(it, mapOf(ExifInterface.TAG_USER_COMMENT to "hal: own not written")) }
-                                        // Neither could be written back: ours as a photo of its own, else the shot is lost
-                                        MediaFiles.Replaced.BROKEN -> media.saveProcessed(processed.bytes, photo.takenAt, processed.exif, place) ?: run {
-                                            _photoLost.tryEmit(Unit)
-                                            null
-                                        }
-                                    }
-                                }
-                            } finally {
-                                shot.close()
-                                release()
-                                _ui.update {
-                                    val newest = newestSeries == seriesId
-                                    it.copy(
-                                        processProgress = if (newest) null else it.processProgress,
-                                        pendingThumbnail = if (newest) null else it.pendingThumbnail,
-                                    )
-                                }
-                            }
-                        } else try {
+                        val saved = try {
                             // The tests' note (D35, until v0.4.0's release): why Photo's photo is the camera's own
                             val why = if (photoMode) mapOf(ExifInterface.TAG_USER_COMMENT to "hal: ${photo.notSeries ?: notOwn ?: "no series"}") else null
                             media.savePhoto(photo.bytes, photo.takenAt, photo.crop, mirror, photo.longExposureNs, tags = why)?.also {
@@ -1973,8 +1888,6 @@ class ViewfinderViewModel(app: Application) : AndroidViewModel(app) {
     private companion object {
         /** A copy of the live picture that takes longer isn't waited for: the live picture fades out instead before the change goes on. */
         const val FREEZE_WAIT_MS = 100L
-        /** The live picture's long side in the thumbnail while its photo is developed. */
-        const val PENDING_THUMBNAIL_PX = 256
         /** Pro's metering steps this often. */
         const val PRO_STEP_MS = 100L
         /** A change of Pro's exposure smaller than this (in natural log, about 6 %) isn't sent. */
@@ -2007,8 +1920,6 @@ class ViewfinderViewModel(app: Application) : AndroidViewModel(app) {
         const val LATE_PLACE_MS = 5_000L
         const val TAG = "Viewfinder"
 
-        /** D50: how long a series' photo waits for the camera's own photo of the moment to show it first (the engine gives up on it after 3 s). */
-        const val PROXY_WAIT_MS = 4_000L
         const val KEY_ZOOM_STEP = 1.1
         const val REFRESH_SETTLE_MS = 300L
         const val MOTION_AROUND_NS = 1_500_000_000L

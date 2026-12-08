@@ -7,11 +7,14 @@ import android.graphics.BitmapFactory
 import android.graphics.ColorSpace
 import android.graphics.Gainmap
 import android.graphics.Matrix
+import android.location.Location
+import android.net.Uri
 import android.os.BatteryManager
 import android.os.Build
 import android.os.PowerManager
 import android.util.Log
 import androidx.core.graphics.createBitmap
+import androidx.core.net.toUri
 import androidx.exifinterface.media.ExifInterface
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -20,18 +23,31 @@ import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.pow
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
-import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import sh.hnet.camera.camera.MotionClip
 import sh.hnet.camera.camera.SeriesSink
 import sh.hnet.camera.camera.SeriesTaken
 import sh.hnet.camera.capabilities.model.PixelSize
@@ -43,14 +59,18 @@ import sh.hnet.camera.processing.GuideImage
 import sh.hnet.camera.processing.Look
 
 /**
- * Photo's own processing (LOGIKA §38): a series' raw frames go to the GPU as the camera takes them ([shot]), then the series is developed in the
- * background, one at a time, encoded as Ultra HDR with the photo's framing and EXIF, and handed back for saving. The GPU's contexts and compiled
- * programs stay for the process' life (the first photo pays for them once). While anything is queued a foreground service of the media processing kind
- * keeps the process alive (D31), on Android 15+ where that kind exists.
+ * Photo's own processing (LOGIKA §38, D50, D56): a series' raw frames go to the GPU as the camera takes them, or – once the GPU holds [GPU_SERIES]
+ * series, or while the phone is warm or its battery low – to the app's storage ([SeriesStore]); the camera's own photo of the moment is saved at once
+ * ([MediaFiles.saveProxy]), and one worker develops the series in the order they were taken, replaces each camera's photo with its own development
+ * ([MediaFiles.replaceProcessed]) and adds the motion video and a place found late. The queue has no limit but the storage's room: a series on the
+ * storage survives the process' end and the phone's restart and is developed when the app starts again ([resume]). The GPU's contexts and compiled
+ * programs stay for the process' life. While anything is queued a foreground service of the media processing kind keeps the process alive (D31), on
+ * Android 15+ where that kind exists.
  */
-class PhotoProcessor(private val context: Context) {
+class PhotoProcessor(private val context: Context, private val media: MediaFiles, private val scope: CoroutineScope) {
     private val power = context.getSystemService(PowerManager::class.java)
     private val battery = context.getSystemService(BatteryManager::class.java)
+    private val store = SeriesStore(context)
 
     private val made = Mutex()
     private var developer: Developer? = null
@@ -61,19 +81,76 @@ class PhotoProcessor(private val context: Context) {
 
     private val _queued = MutableStateFlow(0)
 
-    /** Series taken or being taken and not yet developed: the queue the thumbnail shows, the service runs while it isn't empty. */
+    /** Photos taken as series and not yet developed and saved: the number at the thumbnail; the service runs while it isn't empty. */
     val queued: StateFlow<Int> = _queued.asStateFlow()
 
-    /**
-     * Whether the next photo may be a series: not with a full queue, a phone warm enough to be throttled, the battery nearly empty, or a GPU that failed
-     * (the camera's own photo then, §38.1 p. 10).
-     */
-    fun available(): Boolean = unavailable() == null
+    private val _events = MutableSharedFlow<Event>(extraBufferCapacity = 16)
 
-    /** Why the next photo can't be a series (for the tests' EXIF note, D35); null when it can. */
+    /** What the viewfinder says or follows: a photo lost, one saved (the storage's room changed). */
+    val events: SharedFlow<Event> = _events.asSharedFlow()
+
+    enum class Event { LOST, SAVED }
+
+    /** The series the GPU holds (being developed, waiting next): a series beyond takes the storage. */
+    private val gpuSeries = Semaphore(GPU_SERIES)
+
+    /**
+     * Series on the storage not yet developed: while any is, a new series goes there too – the worker takes them in order, and one that waits for the
+     * GPU's place must never be behind series holding both places.
+     */
+    private val onStorage = AtomicInteger()
+
+    /**
+     * The queue in the order the photos were taken: each photo's place taken as it is handed over ([Shot.submit]), its work filled in once its camera's
+     * photo is saved (null when there is nothing to develop). The worker takes them strictly in this order – the order the GPU's places were given in.
+     */
+    private val tickets = Channel<CompletableDeferred<Work?>>(Channel.UNLIMITED)
+
+    private val _paused = MutableStateFlow(false)
+
+    /** The queue waits for the phone (heat, a low battery) with nothing on the GPU: the service may go, the series on the storage wait safely. */
+    val paused: StateFlow<Boolean> = _paused.asStateFlow()
+
+    /**
+     * The series an earlier process left whole on the storage, found once – before any new series is decided (the half-written ones deleted then, never
+     * this process' own) – and placed first in the queue; their work is filled in by [resume].
+     */
+    private val restored = ArrayList<Pair<CompletableDeferred<Work?>, SeriesStore.Stored>>()
+    private val scanned = scope.async(Dispatchers.IO) {
+        val found = runCatching { store.pending() }.getOrDefault(emptyList())
+        for (stored in found) {
+            onStorage.incrementAndGet()
+            counted()
+            val ticket = CompletableDeferred<Work?>()
+            restored += ticket to stored
+            tickets.trySend(ticket)
+        }
+    }
+
+    init {
+        // One worker for the process: the photos developed one at a time, in the order they were taken
+        scope.launch(Dispatchers.IO) {
+            for (ticket in tickets) {
+                val item = ticket.await() ?: continue
+                runCatching { develop(item) }.onFailure { Log.w(TAG, "Photo not developed: ${it.javaClass.simpleName}") }
+            }
+        }
+    }
+
+    /**
+     * Why the next photo can't be a series (for the tests' EXIF note, D35); null when it can. Only a GPU that failed or a storage without room for a
+     * series (when the GPU holds as many as it may) keeps it the camera's own; a warm phone or a low battery only puts the series on the storage.
+     */
     fun unavailable(): String? {
         if (unusable) return "no gpu"
-        if (_queued.value >= MAX_QUEUED) return "queue"
+        if (gpuSeries.availablePermits == 0 || onStorage.get() > 0 || constrained() != null) {
+            if (!store.fits(TYPICAL_FRAMES, TYPICAL_WIDTH, TYPICAL_HEIGHT)) return "storage"
+        }
+        return null
+    }
+
+    /** The phone too warm or its battery too low for the GPU's work now (its reason), else null. */
+    private fun constrained(): String? {
         val heat = power.currentThermalStatus
         if (heat >= PowerManager.THERMAL_STATUS_MODERATE) return "heat $heat"
         val level = battery.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
@@ -81,24 +158,40 @@ class PhotoProcessor(private val context: Context) {
         return null
     }
 
-    /** One photo's way through: the camera's [SeriesSink] while it takes the frames, then [develop]; [close] if the photo turned out the camera's own. */
+    /** One photo's way through: the camera's [SeriesSink] while it takes the frames, then [Shot.submit]; [Shot.close] if the photo turned out the camera's own. */
     fun shot(): Shot = Shot()
 
     inner class Shot internal constructor() : SeriesSink, AutoCloseable {
         private var series: Developer.Series? = null
+        private var writer: SeriesStore.Writer? = null
+        private var slot = false
         private var counted = false
-
-        /** How many frames the series had, and whether only its reference was developed (the tests' EXIF note, D35). */
-        var note: String? = null
-            private set
+        private var width = 0
+        private var height = 0
 
         override suspend fun begin(frames: Int, width: Int, height: Int): Boolean = withContext(Dispatchers.IO) {
-            // The queue's place taken first, at once (presses in quick succession all passed [available] before any series began)
-            if (!reserve()) return@withContext false
-            val gpu = developer()
-            series = gpu?.let { runCatching { it.series(frames, width, height) }.onFailure { e -> Log.w(TAG, "Series not started: ${e.javaClass.simpleName}") }.getOrNull() }
-            if (series == null) close()
-            series != null
+            this@Shot.width = width
+            this@Shot.height = height
+            // What an earlier process left counts first (it is ahead in the queue)
+            scanned.await()
+            reserve()
+            // The GPU when it has room and nothing waits on the storage before it, and the phone allows the work now; else the storage, where it has room
+            if (onStorage.get() == 0 && constrained() == null && gpuSeries.tryAcquire()) {
+                slot = true
+                val gpu = developer()
+                series = gpu?.let { runCatching { it.series(frames, width, height) }.onFailure { e -> Log.w(TAG, "Series not started: ${e.javaClass.simpleName}") }.getOrNull() }
+                if (series == null) {
+                    slot = false
+                    gpuSeries.release()
+                }
+            }
+            if (series == null && !unusable && store.fits(frames, width, height)) {
+                writer = runCatching { store.start() }.onFailure { Log.w(TAG, "Series not stored: ${it.javaClass.simpleName}") }.getOrNull()
+                if (writer != null) onStorage.incrementAndGet()
+            }
+            val taken = series != null || writer != null
+            if (!taken) close()
+            taken
         }
 
         @Volatile
@@ -107,11 +200,16 @@ class PhotoProcessor(private val context: Context) {
 
         override suspend fun add(samples: ByteBuffer, rowStride: Int, meta: FrameMeta): Boolean {
             refusal = null
-            val into = series ?: return false.also { refusal = "no series" }
             return withContext(Dispatchers.IO) {
-                runCatching { into.add(samples, rowStride, meta) }
+                runCatching {
+                    series?.let { return@runCatching it.add(samples, rowStride, meta) }
+                    // On the storage: straight from the camera's buffer (written before it goes back)
+                    writer?.let { it.frame(samples, rowStride, meta); return@runCatching true }
+                    refusal = "no series"
+                    false
+                }
                     .onFailure {
-                        Log.w(TAG, "Frame not uploaded: ${it.javaClass.simpleName}: ${it.message}")
+                        Log.w(TAG, "Frame not taken: ${it.javaClass.simpleName}: ${it.message}")
                         refusal = "${it.javaClass.simpleName}: ${it.message}"
                     }
                     .getOrDefault(false)
@@ -120,76 +218,285 @@ class PhotoProcessor(private val context: Context) {
         }
 
         /**
-         * The series developed and encoded: the JPEG (Ultra HDR, the photo's framing, [mirror]ed where asked) with its EXIF's values; null when it failed.
-         * [progress] hears 0..1 as the steps go.
+         * The photo handed over once its frames are in: its place in the queue taken now (the order it was taken in), the camera's own photo of the
+         * moment saved at once (D50), the series developed in the queue's turn and saved in its place. [motion]: the motion photo's video to add (null,
+         * or completing with null, for none); [latePlace]: a place found after the photo, when it had none.
          */
-        suspend fun develop(taken: SeriesTaken, orientation: Int, takenAt: Long, mirror: Boolean, progress: (Float) -> Unit): Processed? = withContext(Dispatchers.IO) {
-            val into = series ?: return@withContext null
+        fun submit(taken: SeriesTaken, orientation: Int, takenAt: Long, mirror: Boolean, place: Location?, motion: Deferred<MotionClip?>?, latePlace: Deferred<Location?>?) {
+            val gpu = series
+            val disk = writer
             series = null
-            val started = System.currentTimeMillis()
-            try {
-                val gpu = developer() ?: return@withContext null
-                val done = HashSet<String>()
-                // The camera's own photo (D45) decoded meanwhile, waited for only once the exposure is known
-                val photo = taken.guide?.let { pending -> async(Dispatchers.Default) { pending.await()?.let { guideOf(it, taken.zoom) } } }
-                var photoCame = false
-                val guide = photo?.let { { runBlocking { withTimeoutOrNull(GUIDE_DECODE_MS) { it.await() } }.also { image -> photoCame = image != null } } }
-                // When the GPU took the series up: the wait behind earlier photos of the queue, not counted in any step
-                var gpuStarted = 0L
-                val developed = gpu.develop(into, Look(), { step, _ ->
-                    if (gpuStarted == 0L) gpuStarted = System.currentTimeMillis()
-                    val name = step.substringBefore(':')
-                    if (done.add(name)) progress((STEPS[name] ?: return@develop) * DEVELOPING)
-                }, guide)
-                if (developed.fallback) Log.w(TAG, "Series developed from its reference frame alone")
-                val colors = when {
-                    developed.guided -> "phone's tones"
-                    photo == null -> "no phone photo"
-                    photoCame -> "phone photo not matched"
-                    else -> "phone photo missing"
+            writer = null
+            val heldSlot = slot
+            slot = false
+            val wasCounted = counted
+            counted = false
+            if (!wasCounted || (gpu == null && disk == null)) {
+                gpu?.close()
+                if (heldSlot) gpuSeries.release()
+                disk?.let { it.abandon(); onStorage.decrementAndGet() }
+                if (wasCounted) done()
+                return
+            }
+            val ticket = CompletableDeferred<Work?>()
+            tickets.trySend(ticket)
+            scope.launch {
+                // Every in-place write to this photo's file one at a time (a late place, the replacement, the motion video)
+                val edits = Mutex()
+                val finished = java.util.concurrent.atomic.AtomicBoolean(false)
+                var stored: SeriesStore.Stored? = null
+                try {
+                    val guide = taken.guide?.let { pending -> withTimeoutOrNull(PROXY_WAIT_MS) { pending.await() } }
+                    if (disk != null) {
+                        // Stored whole first (a process that ends while the camera's photo is saved keeps the series), its photo's address added after
+                        val job = SeriesStore.Job(
+                            width = width, height = height, ultraHdr = taken.ultraHdr, zoom = taken.zoom, aspect = taken.aspect, cropShare = taken.cropShare?.toList(),
+                            exposureNs = taken.exposureNs, iso = taken.iso, aperture = taken.aperture, focalLength = taken.focalLength, focalLength35 = taken.focalLength35,
+                            orientation = orientation, takenAt = takenAt, mirror = mirror, place = place?.let { SeriesStore.Place.of(it) }, proxyPending = guide != null,
+                        )
+                        stored = withContext(Dispatchers.IO) { disk.finish(job, guide) }
+                    }
+                    // The camera's photo in the gallery at once; whatever goes wrong with it (memory for the cut), the development goes on
+                    val proxy = guide?.let { bytes ->
+                        runCatching { media.saveProxy(bytes, takenAt, orientation, taken.aspect, mirror, note = "hal: until own", place) }
+                            .onFailure { Log.w(TAG, "Camera's photo not saved first: ${it.javaClass.simpleName}") }
+                            .getOrNull()
+                    }
+                    // A place found late goes into the camera's photo at once (unless ours is saved by then: the worker puts it there)
+                    if (latePlace != null && proxy != null) launch {
+                        latePlace.await()?.let { fix -> edits.withLock { if (!finished.get()) media.addLocation(proxy, fix) } }
+                    }
+                    if (disk != null) {
+                        val kept = stored
+                        if (kept == null) {
+                            // Not stored: the camera's photo stays the photo
+                            proxy?.let { edits.withLock { media.addTags(it, mapOf(ExifInterface.TAG_USER_COMMENT to "hal: own not stored")) } } ?: _events.tryEmit(Event.LOST)
+                            return@launch
+                        }
+                        proxy?.let { uri -> withContext(Dispatchers.IO) { kept.keepProxy(uri.toString()) } }
+                        // Kept with the series as they come (the development may come after this process)
+                        motion?.let { launch { it.await()?.let { clip -> withContext(Dispatchers.IO) { kept.keepClip(clip) } } } }
+                        latePlace?.let { launch { it.await()?.let { fix -> withContext(Dispatchers.IO) { kept.keepPlace(fix) } } } }
+                        ticket.complete(Work.Stored(kept, motion, latePlace, edits, finished))
+                    } else {
+                        ticket.complete(Work.Gpu(gpu!!, taken, guide, orientation, takenAt, mirror, place, proxy, motion, latePlace, edits, finished))
+                    }
+                } finally {
+                    // Nothing to develop after all (not stored, or this failed): its place in the queue and what it held go
+                    if (ticket.complete(null)) {
+                        if (gpu != null) {
+                            gpu.close()
+                            gpuSeries.release()
+                        }
+                        if (disk != null) {
+                            stored?.delete() ?: disk.abandon()
+                            onStorage.decrementAndGet()
+                        }
+                        done()
+                    }
                 }
-                progress(DEVELOPING)
-                val encodeStart = System.nanoTime()
-                val (bytes, size) = encode(developed, taken, orientation, mirror)
-                val encodeMs = (System.nanoTime() - encodeStart) / 1e6
-                // D49 (tests only, removed with D35's note): where the time went – from the shot to the development's start (the series), the wait for
-                // the GPU behind earlier photos, each step of the development, the encoding, and from the shot to the encoded photo
-                val steps = developed.timesMs.entries.filter { it.value >= 50 }.joinToString(" ") { "${it.key.removeSuffix("Ms")} ${seconds(it.value)}" }
-                note = "own ${into.frames}/${into.capacity}" + (if (developed.fallback) ", reference only" else "") + ", $colors, ${seconds(developed.timesMs.values.sum())} s" +
-                    " (wait ${seconds((started - takenAt).toDouble())}; queue ${seconds(((gpuStarted.takeIf { it > 0 } ?: started) - started).toDouble())}; $steps; encode ${seconds(encodeMs)}; total ${seconds((System.currentTimeMillis() - takenAt).toDouble())})"
-                progress(1f)
-                Processed(bytes, size, exif(taken, orientation, takenAt, size) + listOfNotNull(note?.let { ExifInterface.TAG_USER_COMMENT to it }))
-            } catch (e: Throwable) {
-                Log.w(TAG, "Series not developed: ${e.javaClass.simpleName}")
-                null
-            } finally {
-                // The queue's place stays until the photo is saved ([close], after the saving): the badge and the service last as long
-                into.close()
             }
         }
 
         override fun close() {
             series?.close()
             series = null
+            if (slot) {
+                slot = false
+                gpuSeries.release()
+            }
+            writer?.let {
+                it.abandon()
+                onStorage.decrementAndGet()
+            }
+            writer = null
             if (counted) {
                 counted = false
-                _queued.update { (it - 1).coerceAtLeast(0) }
+                done()
             }
         }
 
-        /** A place in the queue, unless it is full; the service started with the first. */
-        private fun reserve(): Boolean {
-            if (counted) return true
-            while (true) {
-                val now = _queued.value
-                if (now >= MAX_QUEUED) return false
-                if (_queued.compareAndSet(now, now + 1)) break
-            }
+        private fun reserve() {
+            if (counted) return
             counted = true
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
-                runCatching { context.startForegroundService(Intent(context, ProcessingService::class.java)) }.onFailure { Log.w(TAG, "Service not started: ${it.javaClass.simpleName}") }
+            counted()
+        }
+    }
+
+    /** A photo in the queue: the service started with the first. */
+    private fun counted() {
+        _queued.update { it + 1 }
+        startService()
+    }
+
+    /** The service started (or none exists before Android 15); false when the system refused it now (the app in the background). */
+    private fun startService(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.VANILLA_ICE_CREAM) return true
+        return runCatching { context.startForegroundService(Intent(context, ProcessingService::class.java)) }
+            .onFailure { Log.w(TAG, "Service not started: ${it.javaClass.simpleName}") }
+            .isSuccess
+    }
+
+    private fun done() = _queued.update { (it - 1).coerceAtLeast(0) }
+
+    /** A series waiting for the worker: on the GPU (with everything its photo needs) or on the storage; [edits] and [finished] guard its photo's file. */
+    private sealed class Work(val edits: Mutex, val finished: java.util.concurrent.atomic.AtomicBoolean) {
+        class Gpu(
+            val series: Developer.Series, val taken: SeriesTaken, val guide: ByteArray?, val orientation: Int, val takenAt: Long, val mirror: Boolean,
+            val place: Location?, val proxy: Uri?, val motion: Deferred<MotionClip?>?, val latePlace: Deferred<Location?>?,
+            edits: Mutex, finished: java.util.concurrent.atomic.AtomicBoolean,
+        ) : Work(edits, finished)
+
+        /** [motion] and [latePlace] only when stored by this process (a restored series has them in its job). */
+        class Stored(
+            val stored: SeriesStore.Stored, val motion: Deferred<MotionClip?>?, val latePlace: Deferred<Location?>?,
+            edits: Mutex = Mutex(), finished: java.util.concurrent.atomic.AtomicBoolean = java.util.concurrent.atomic.AtomicBoolean(false),
+        ) : Work(edits, finished)
+    }
+
+    /**
+     * The series left on the storage by an earlier process developed in their turn (called when the app starts, after the replacements cut short are
+     * undone), each replacing its camera's photo.
+     */
+    suspend fun resume() {
+        scanned.await()
+        for ((ticket, stored) in restored) ticket.complete(Work.Stored(stored, null, null))
+        restored.clear()
+    }
+
+    /** One photo of the queue: developed (the GPU allowing), saved in place of its camera's photo, its motion video and place added. */
+    private suspend fun develop(item: Work) {
+        // The phone warm or its battery low: the queue waits (the series are safe where they are); with nothing on the GPU the service may go meanwhile
+        if (constrained() != null) {
+            if (gpuSeries.availablePermits == GPU_SERIES) _paused.value = true
+            while (constrained() != null) delay(CONSTRAINED_POLL_MS)
+            if (_paused.value) {
+                _paused.value = false
+                // Without the service the system may end the process mid-development (an attempt lost): the work goes on once it can run again –
+                // the app back in front lets it start
+                while (!startService()) delay(CONSTRAINED_POLL_MS)
             }
-            return true
+        }
+        var saved = false
+        when (item) {
+            is Work.Gpu -> try {
+                val processed = developSeries(item.series, item.taken, item.guide, item.orientation, item.takenAt, item.mirror, "")
+                val place = item.place ?: item.latePlace?.let { settled(it) }
+                val clip = item.motion?.let { settled(it) }
+                saved = item.edits.withLock { save(processed, item.proxy, item.takenAt, place, clip).also { item.finished.set(true) } }
+            } finally {
+                gpuSeries.release()
+                done()
+            }
+            is Work.Stored -> {
+                // Kept for a later start when the GPU can't take it now (a context refused, no memory for its frames) – unless tried too often already
+                var keep = false
+                try {
+                    val job = item.stored.job
+                    // Its camera's photo: as kept, else (the process ended while it was saved) found by the photo's name
+                    val proxy = job.proxy?.toUri() ?: if (job.proxyPending) media.ownPhoto(FileNames.photo(job.takenAt)) else null
+                    if (job.attempts >= MAX_ATTEMPTS) {
+                        Log.w(TAG, "Stored series given up after ${job.attempts} attempts")
+                        item.edits.withLock { proxy?.let { media.addTags(it, mapOf(ExifInterface.TAG_USER_COMMENT to "hal: own gave up")) }; item.finished.set(true) }
+                        if (proxy == null) _events.tryEmit(Event.LOST)
+                        return
+                    }
+                    val processed = gpuSeries.withPermit {
+                        // Kept for a later start only when there is no GPU at all now; anything else counts as an attempt
+                        val gpu = developer() ?: return@withPermit null.also { keep = true }
+                        // Counted before the GPU's work starts: a series this process ends in (or the GPU refuses) is tried again only a few times
+                        item.stored.attempt()
+                        val series = runCatching { gpu.series(job.frames, job.width, job.height) }.onFailure { Log.w(TAG, "Series not started: ${it.javaClass.simpleName}") }.getOrNull()
+                            ?: return@withPermit null
+                        val read = runCatching { item.stored.frames { samples, rowStride, meta -> series.add(samples, rowStride, meta) } }.getOrDefault(0)
+                        if (read == 0) {
+                            series.close()
+                            return@withPermit null
+                        }
+                        val taken = SeriesTaken(
+                            read, job.ultraHdr, job.zoom, job.aspect, job.cropShare?.toDoubleArray(), job.exposureNs, job.iso, job.aperture, job.focalLength, job.focalLength35,
+                        )
+                        developSeries(series, taken, item.stored.guide(), job.orientation, job.takenAt, job.mirror, " (stored)")
+                    }
+                    if (keep) return
+                    // The place and the video as this process heard them, else as the series kept them
+                    val place = job.place?.location() ?: item.latePlace?.let { settled(it) } ?: item.stored.job.place?.location()
+                    val clip = item.motion?.let { settled(it) } ?: item.stored.clip()
+                    saved = item.edits.withLock { save(processed, proxy, job.takenAt, place, clip).also { item.finished.set(true) } }
+                } finally {
+                    if (!keep) item.stored.delete()
+                    onStorage.decrementAndGet()
+                    done()
+                }
+            }
+        }
+        // Once its files are gone: the room the viewfinder shows follows
+        if (saved) _events.tryEmit(Event.SAVED)
+    }
+
+    /** A deferred value that is due by now (a few seconds after the photo at most), not waited for long. */
+    private suspend fun <T> settled(value: Deferred<T?>): T? = withTimeoutOrNull(SETTLE_MS) { value.await() }
+
+    /**
+     * The developed photo saved: in place of the camera's photo when there is one, else as a photo of its own; the camera's photo stays when the
+     * development failed. Returns whether a photo is there.
+     */
+    private suspend fun save(processed: Processed?, proxy: Uri?, takenAt: Long, place: Location?, clip: MotionClip?): Boolean {
+        val saved: Uri? = when {
+            processed == null && proxy == null -> null
+            processed == null -> proxy?.also { media.addTags(it, mapOf(ExifInterface.TAG_USER_COMMENT to "hal: own failed")) }
+            proxy == null -> media.saveProcessed(processed.bytes, takenAt, processed.exif, place)
+            else -> when (media.replaceProcessed(proxy, processed.bytes, processed.exif, place)) {
+                MediaFiles.Replaced.REPLACED -> proxy
+                MediaFiles.Replaced.KEPT -> proxy.also { media.addTags(it, mapOf(ExifInterface.TAG_USER_COMMENT to "hal: own not written")) }
+                // Neither could be written back: ours as a photo of its own
+                MediaFiles.Replaced.BROKEN -> media.saveProcessed(processed.bytes, takenAt, processed.exif, place)
+            }
+        }
+        if (saved == null) {
+            _events.tryEmit(Event.LOST)
+            return false
+        }
+        clip?.let { media.addMotion(saved, it) }
+        return true
+    }
+
+    /**
+     * A series developed and encoded: the JPEG (Ultra HDR, the photo's framing, [mirror]ed where asked) with its EXIF's values; null when it failed.
+     * [guide]: the camera's own photo of the moment (its JPEG), whose tones, colors and detail the picture takes (D45). The series is closed by it.
+     */
+    private suspend fun developSeries(
+        series: Developer.Series, taken: SeriesTaken, guide: ByteArray?, orientation: Int, takenAt: Long, mirror: Boolean, where: String,
+    ): Processed? = withContext(Dispatchers.IO) {
+        val started = System.currentTimeMillis()
+        try {
+            val gpu = developer() ?: return@withContext null
+            // The camera's own photo (D45) decoded meanwhile, waited for only once the exposure is known
+            val photo = guide?.let { bytes -> async(Dispatchers.Default) { guideOf(bytes, taken.zoom) } }
+            var photoCame = false
+            val guideImage = photo?.let { { runBlocking { withTimeoutOrNull(GUIDE_DECODE_MS) { it.await() } }.also { image -> photoCame = image != null } } }
+            val developed = gpu.develop(series, Look(), { _, _ -> }, guideImage)
+            if (developed.fallback) Log.w(TAG, "Series developed from its reference frame alone")
+            val colors = when {
+                developed.guided -> "phone's tones"
+                photo == null -> "no phone photo"
+                photoCame -> "phone photo not matched"
+                else -> "phone photo missing"
+            }
+            val encodeStart = System.nanoTime()
+            val (bytes, size) = encode(developed, taken, orientation, mirror)
+            val encodeMs = (System.nanoTime() - encodeStart) / 1e6
+            // D49 (tests only, removed with D35's note): where the time went – from the shot to the development's start (the series and the queue),
+            // each step of the development, the encoding, and from the shot to the encoded photo
+            val steps = developed.timesMs.entries.filter { it.value >= 50 }.joinToString(" ") { "${it.key.removeSuffix("Ms")} ${seconds(it.value)}" }
+            val note = "own ${series.frames}/${series.capacity}$where" + (if (developed.fallback) ", reference only" else "") + ", $colors, ${seconds(developed.timesMs.values.sum())} s" +
+                " (wait ${seconds((started - takenAt).toDouble())}; $steps; encode ${seconds(encodeMs)}; total ${seconds((System.currentTimeMillis() - takenAt).toDouble())})"
+            Processed(bytes, size, exif(taken, orientation, takenAt, size) + (ExifInterface.TAG_USER_COMMENT to note))
+        } catch (e: Throwable) {
+            Log.w(TAG, "Series not developed: ${e.javaClass.simpleName}")
+            null
+        } finally {
+            series.close()
         }
     }
 
@@ -339,28 +646,32 @@ class PhotoProcessor(private val context: Context) {
         const val TAG = "PhotoProcessor"
         const val QUALITY = 95
 
-        /** Series at once (LOGIKA §38.1 p. 10): the frames of each wait on the GPU (about 200 MB). */
-        const val MAX_QUEUED = 3
+        /** Series the GPU holds at once (D56): the one being developed and the next; each takes about 200 MB of it. */
+        const val GPU_SERIES = 2
+
+        /** Developments of a stored series started before it is given up (each one the process ended in counts). */
+        const val MAX_ATTEMPTS = 2
+
+        /** A series' usual size, for whether the storage has room before its size is known. */
+        const val TYPICAL_FRAMES = 8
+        const val TYPICAL_WIDTH = 4080
+        const val TYPICAL_HEIGHT = 3072
 
         /** The camera's own photo for the tones, colors and detail (D45) at half its size, and how long its decoding may still be waited for. */
         const val GUIDE_SUBSAMPLE = 2
         const val GUIDE_DECODE_MS = 3_000L
 
-        /** The battery's level at or below which photos stay the camera's own (unless charging). */
+        /** How long the camera's photo of the moment is waited for, to be saved at once. */
+        const val PROXY_WAIT_MS = 4_000L
+
+        /** How long a motion video or a late place still due is waited for when the photo is saved (they come within seconds of the shot). */
+        const val SETTLE_MS = 10_000L
+
+        /** How often a queue held back by heat or a low battery looks again. */
+        const val CONSTRAINED_POLL_MS = 5_000L
+
+        /** The battery's level at or below which the queue waits (unless charging). */
         const val LOW_BATTERY = 10
         const val EPSILON = 1f / 2048
-
-        /** The development's share of the whole (encoding the JPEG is the rest). */
-        const val DEVELOPING = 0.9f
-
-        /**
-         * Where each step of the development starts, as a share of it (from the steps' times of nine series on the Pixel 9 Pro with the Wronski merge,
-         * 1 Dec 2026; a single frame's cells, neutral and demosaic take the merge's place).
-         */
-        val STEPS = mapOf(
-            "align" to 0.02f, "normalize" to 0.19f, "cells" to 0.20f, "neutral" to 0.20f, "demosaic" to 0.20f, "robustness" to 0.20f,
-            "precision" to 0.23f, "prepare" to 0.23f, "gather" to 0.26f, "warp" to 0.28f,
-            "exposure" to 0.29f, "place" to 0.31f, "fusion" to 0.46f, "curve" to 0.47f, "tone" to 0.54f, "finish" to 0.55f, "guide" to 0.68f, "output" to 0.98f,
-        )
     }
 }

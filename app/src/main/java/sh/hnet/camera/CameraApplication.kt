@@ -24,8 +24,8 @@ class CameraApplication : Application() {
 
     val captures: CaptureOutput by lazy { CaptureOutput(this) }
 
-    /** Photo's own processing on the GPU (LOGIKA §38): one queue for the process, whichever screen took the photos. */
-    val processor: PhotoProcessor by lazy { PhotoProcessor(this) }
+    /** Photo's own processing on the GPU (LOGIKA §38): one queue for the process, whichever screen took the photos (D56: also those of earlier processes). */
+    val processor: PhotoProcessor by lazy { PhotoProcessor(this, media, appScope) }
     val bursts: BurstSaver by lazy { BurstSaver(this, media, appScope) }
 
     /** The Night suggestion closed: hidden until the app starts again (SPEC §9.1). */
@@ -38,8 +38,14 @@ class CameraApplication : Application() {
         super.onCreate()
         // Only when the process starts: no recording of this process can be pending then
         appScope.launch {
-            media.restoreInterrupted()
-            media.removeAbandoned()
+            try {
+                media.restoreInterrupted()
+                media.removeAbandoned()
+            } finally {
+                // D56: the series an earlier process left on the storage, developed in place of their camera's photos (after any replacement cut short is
+                // undone)
+                processor.resume()
+            }
         }
         appScope.launch { bursts.resume() }
     }
