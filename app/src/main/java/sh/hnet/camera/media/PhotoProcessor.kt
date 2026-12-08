@@ -138,7 +138,7 @@ class PhotoProcessor(private val context: Context, private val media: MediaFiles
     }
 
     /**
-     * Why the next photo can't be a series (for the tests' EXIF note, D35); null when it can. Only a GPU that failed or a storage without room for a
+     * Why the next photo can't be a series (logged); null when it can. Only a GPU that failed or a storage without room for a
      * series (when the GPU holds as many as it may) keeps it the camera's own; a warm phone or a low battery only puts the series on the storage.
      */
     fun unavailable(): String? {
@@ -258,7 +258,7 @@ class PhotoProcessor(private val context: Context, private val media: MediaFiles
                     }
                     // The camera's photo in the gallery at once; whatever goes wrong with it (memory for the cut), the development goes on
                     val proxy = guide?.let { bytes ->
-                        runCatching { media.saveProxy(bytes, takenAt, orientation, taken.aspect, mirror, note = "hal: until own", place) }
+                        runCatching { media.saveProxy(bytes, takenAt, orientation, taken.aspect, mirror, place) }
                             .onFailure { Log.w(TAG, "Camera's photo not saved first: ${it.javaClass.simpleName}") }
                             .getOrNull()
                     }
@@ -270,7 +270,8 @@ class PhotoProcessor(private val context: Context, private val media: MediaFiles
                         val kept = stored
                         if (kept == null) {
                             // Not stored: the camera's photo stays the photo
-                            proxy?.let { edits.withLock { media.addTags(it, mapOf(ExifInterface.TAG_USER_COMMENT to "hal: own not stored")) } } ?: _events.tryEmit(Event.LOST)
+                            Log.w(TAG, "Series not stored: the camera's photo stays")
+                            if (proxy == null) _events.tryEmit(Event.LOST)
                             return@launch
                         }
                         proxy?.let { uri -> withContext(Dispatchers.IO) { kept.keepProxy(uri.toString()) } }
@@ -397,7 +398,6 @@ class PhotoProcessor(private val context: Context, private val media: MediaFiles
                     val proxy = job.proxy?.toUri() ?: if (job.proxyPending) media.ownPhoto(FileNames.photo(job.takenAt)) else null
                     if (job.attempts >= MAX_ATTEMPTS) {
                         Log.w(TAG, "Stored series given up after ${job.attempts} attempts")
-                        item.edits.withLock { proxy?.let { media.addTags(it, mapOf(ExifInterface.TAG_USER_COMMENT to "hal: own gave up")) }; item.finished.set(true) }
                         if (proxy == null) _events.tryEmit(Event.LOST)
                         return
                     }
@@ -444,11 +444,11 @@ class PhotoProcessor(private val context: Context, private val media: MediaFiles
     private suspend fun save(processed: Processed?, proxy: Uri?, takenAt: Long, place: Location?, clip: MotionClip?): Boolean {
         val saved: Uri? = when {
             processed == null && proxy == null -> null
-            processed == null -> proxy?.also { media.addTags(it, mapOf(ExifInterface.TAG_USER_COMMENT to "hal: own failed")) }
+            processed == null -> proxy?.also { Log.w(TAG, "Not developed: the camera's photo stays") }
             proxy == null -> media.saveProcessed(processed.bytes, takenAt, processed.exif, place)
             else -> when (media.replaceProcessed(proxy, processed.bytes, processed.exif, place)) {
                 MediaFiles.Replaced.REPLACED -> proxy
-                MediaFiles.Replaced.KEPT -> proxy.also { media.addTags(it, mapOf(ExifInterface.TAG_USER_COMMENT to "hal: own not written")) }
+                MediaFiles.Replaced.KEPT -> proxy.also { Log.w(TAG, "Not written over the camera's photo, which stays") }
                 // Neither could be written back: ours as a photo of its own
                 MediaFiles.Replaced.BROKEN -> media.saveProcessed(processed.bytes, takenAt, processed.exif, place)
             }
@@ -486,12 +486,14 @@ class PhotoProcessor(private val context: Context, private val media: MediaFiles
             val encodeStart = System.nanoTime()
             val (bytes, size) = encode(developed, taken, orientation, mirror)
             val encodeMs = (System.nanoTime() - encodeStart) / 1e6
-            // D49 (tests only, removed with D35's note): where the time went – from the shot to the development's start (the series and the queue),
-            // each step of the development, the encoding, and from the shot to the encoded photo
+            // Where the time went, for the log: from the shot to the development's start (the series and the queue), each step, the encoding, the total
             val steps = developed.timesMs.entries.filter { it.value >= 50 }.joinToString(" ") { "${it.key.removeSuffix("Ms")} ${seconds(it.value)}" }
-            val note = "own ${series.frames}/${series.capacity}$where" + (if (developed.fallback) ", reference only" else "") + ", $colors, ${seconds(developed.timesMs.values.sum())} s" +
-                " (wait ${seconds((started - takenAt).toDouble())}; $steps; encode ${seconds(encodeMs)}; total ${seconds((System.currentTimeMillis() - takenAt).toDouble())})"
-            Processed(bytes, size, exif(taken, orientation, takenAt, size) + (ExifInterface.TAG_USER_COMMENT to note))
+            Log.i(
+                TAG,
+                "Developed ${series.frames}/${series.capacity}$where" + (if (developed.fallback) ", reference only" else "") + ", $colors, ${seconds(developed.timesMs.values.sum())} s" +
+                    " (wait ${seconds((started - takenAt).toDouble())}; $steps; encode ${seconds(encodeMs)}; total ${seconds((System.currentTimeMillis() - takenAt).toDouble())})",
+            )
+            Processed(bytes, size, exif(taken, orientation, takenAt, size))
         } catch (e: Throwable) {
             Log.w(TAG, "Series not developed: ${e.javaClass.simpleName}")
             null

@@ -165,9 +165,18 @@ class FrameAnalyzer(private val previewRatio: () -> Double) {
         val near = magnitude
         val wide = wideMagnitude
         near.fill(0)
+        // Each point the mean of its step × step block (a larger analysis frame read every second pixel would keep the sensor's full noise and alias fine
+        // texture: the thresholds are for a frame of about EDGE_WIDTH the camera scaled down)
+        val area = step * step
         for (y in 0 until h) {
-            val row = step * y * plane.rowStride + high
-            for (x in 0 until w) luma[y * w + x] = buffer.get(row + step * x * plane.pixelStride).toInt() and 0xFF
+            for (x in 0 until w) {
+                var sum = 0
+                for (dy in 0 until step) {
+                    val row = (step * y + dy) * plane.rowStride + high
+                    for (dx in 0 until step) sum += buffer.get(row + (step * x + dx) * plane.pixelStride).toInt() and 0xFF
+                }
+                luma[y * w + x] = sum / area
+            }
         }
         val w2 = 2 * w
         for (y in 2 until h - 2) for (x in 2 until w - 2) {
@@ -243,8 +252,15 @@ class FrameAnalyzer(private val previewRatio: () -> Double) {
         for (y in 0 until h) {
             val base = y * row + high
             val out = y * w
-            for (x in 0 until w) luma[out + x] = buffer.get(base + x * step)
+            if (step == 1) {
+                // 8-bit luma: the row at once
+                buffer.position(base)
+                buffer.get(luma, out, w)
+            } else {
+                for (x in 0 until w) luma[out + x] = buffer.get(base + x * step)
+            }
         }
+        buffer.rewind()
         decoding = true
         val started = generation
         val sensorOrientation = frame.sensorOrientation

@@ -88,9 +88,9 @@ class MediaFiles(private val context: Context) {
     /**
      * D50: the camera's own photo of a series' moment saved at once, to be seen and opened while the app develops its own, which then replaces it in place
      * ([replaceProcessed]). Its pixels lie as the sensor's: turned by its EXIF ([orientation] degrees clockwise, as the JPEG's), cut to the shot's
-     * [aspect] (the long side over the short), mirrored where asked; [note] in its EXIF's user comment (the tests' D35).
+     * [aspect] (the long side over the short), mirrored where asked.
      */
-    suspend fun saveProxy(bytes: ByteArray, takenAt: Long, orientation: Int, aspect: Double, mirror: Boolean, note: String?, location: Location?): Uri? {
+    suspend fun saveProxy(bytes: ByteArray, takenAt: Long, orientation: Int, aspect: Double, mirror: Boolean, location: Location?): Uri? {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }.also { BitmapFactory.decodeByteArray(bytes, 0, bytes.size, it) }
         if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
         val long = maxOf(bounds.outWidth, bounds.outHeight)
@@ -109,7 +109,6 @@ class MediaFiles(private val context: Context) {
                 else -> ExifInterface.ORIENTATION_NORMAL
             }
             put(ExifInterface.TAG_ORIENTATION, turn.toString())
-            note?.let { put(ExifInterface.TAG_USER_COMMENT, it) }
         }
         return writePhoto(bytes, takenAt, FileNames.photo(takenAt), crop, mirror, mark = null, tags = tags, location = location, turn = orientation)
             ?.also { show(it, "image/jpeg", takenAt = takenAt) }

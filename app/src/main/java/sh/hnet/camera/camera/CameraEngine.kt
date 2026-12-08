@@ -228,8 +228,6 @@ class CapturedPhoto(
     val raw50: Raw50Shot? = null,
     /** Photo's own processing: the series went to the [SeriesSink] ([bytes] empty: the app develops the photo). */
     val series: SeriesTaken? = null,
-    /** A series was asked for and this is the camera's own photo: why (for the tests' EXIF note, D35). */
-    val notSeries: String? = null,
 )
 
 /**
@@ -243,7 +241,7 @@ interface SeriesSink {
     /** One frame: its 16-bit samples (valid only until this returns), [rowStride] bytes from one row to the next, its metadata; false when it didn't get it. */
     suspend fun add(samples: ByteBuffer, rowStride: Int, meta: FrameMeta): Boolean
 
-    /** Why the last frame refused by [add] wasn't taken (the tests' EXIF note, D35). */
+    /** Why the last frame refused by [add] wasn't taken (logged with the series' outcome). */
     val refusal: String? get() = null
 }
 
@@ -756,6 +754,8 @@ class CameraEngine(context: Context) {
                 guiding?.cancel()
                 guiding = null
             }
+            // Why a series asked for became the camera's own photo, for the log
+            notSeries?.let { Log.i(TAG, "Camera's own photo instead of a series: $it") }
         }
         val rawOut = rawOutput?.takeIf { request.raw && !video && lensMatches }
         val rawOtherLens = rawOutput != null && request.raw && !video && rawOut == null
@@ -853,7 +853,7 @@ class CameraEngine(context: Context) {
         // stop's label: the Pixel's tele is about 4.5× shown as 5×)
         val rawZoom = shotZoom / (rawOut?.lens?.let { lens -> request.camera.zoom.stops.firstOrNull { it.lens == lens }?.optical } ?: 1.0)
         val raw = rawOut?.let { rawShot(it, completed, rawLost, request, orientation, location, rawZoom) }
-        return CapturedPhoto(bytes, output.format, cropFor(output.plan.capture, request), takenAt, if (startedAt != 0L) startedAt else image.timestamp, motionSource, orientation, longExposureNs, raw, rawOtherLens, notSeries = notSeries)
+        return CapturedPhoto(bytes, output.format, cropFor(output.plan.capture, request), takenAt, if (startedAt != 0L) startedAt else image.timestamp, motionSource, orientation, longExposureNs, raw, rawOtherLens)
     }
 
     /**
@@ -1014,7 +1014,7 @@ class CameraEngine(context: Context) {
         }
         var delivered = 0
         var skipped = 0
-        // Why frames were left out (the tests' EXIF note, D35): no result, a result the development can't describe, refused by the sink
+        // Why frames were left out (logged): no result, a result the development can't describe, refused by the sink
         val why = LinkedHashMap<String, Int>()
         fun skip(reason: String) {
             skipped++
@@ -1058,6 +1058,8 @@ class CameraEngine(context: Context) {
             val reasons = why.entries.joinToString(", ") { (reason, count) -> "$count $reason" }
             return missed("no frames (skipped $skipped${if (reasons.isEmpty()) "" else ": $reasons"}, lost ${lost.size}, ${SystemClock.uptimeMillis() - seriesFrom} ms)")
         }
+        // How the series went, for the log (its pace with the session's other streams, frames lost or left out on the way to the storage or the GPU)
+        Log.i(TAG, "Series: $delivered frames in ${SystemClock.uptimeMillis() - seriesFrom} ms, skipped $skipped, lost ${lost.size}")
         val rawZoom = shotZoom / (lens?.let { l -> request.camera.zoom.stops.firstOrNull { it.lens == l }?.optical } ?: 1.0)
         val focal = first.get(CaptureResult.LENS_FOCAL_LENGTH)
         val sensor = chars.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
@@ -1581,6 +1583,8 @@ class CameraEngine(context: Context) {
         val raw50: Boolean = false,
         /** Photo's own processing: the lenses whose raw streams the rung has (null: the logical camera's). */
         val rawSet: List<String?>? = null,
+        /** The analysis stream at its larger size ([ANALYSIS_WIDE]): a small QR code still has a few pixels a module. */
+        val wideAnalysis: Boolean = false,
     )
 
     private fun rungs(request: CameraRequest): List<Rung> {
@@ -1601,6 +1605,9 @@ class CameraEngine(context: Context) {
                     request.processing && spec.raw != null -> photo.flatMap { rung -> seriesSets(request).map { rung.copy(raw = true, rawSet = it) } + rung }
                     else -> photo
                 }
+                    // Each rung with the analysis stream first at its larger size, then at its small one – right after each other, so the larger size
+                    // never costs the raw streams or the motion photo (a badge's QR code at arm's length had 1.6 pixels a module at 640 across and wasn't read)
+                    .flatMap { if (it.analysis) listOf(it.copy(wideAnalysis = true), it) else listOf(it) }
             }
             Mode.VIDEO -> {
                 // AVC only where chosen (Settings › Video) or HEVC is missing; HLG is always HEVC
@@ -1641,6 +1648,8 @@ class CameraEngine(context: Context) {
             val last = index == rungs.lastIndex
             // A change wanted meanwhile: this ladder is for nothing any more
             if (desired.value.shape() != want.shape()) return false
+            // A rung with the analysis stream needs a size for it; without one (no larger size) the next rung is tried, the camera not asked
+            if (rung.analysis && analysisSize(spec, rung.range, rung.wideAnalysis) == null) continue
             val confirmed = if (spec.sessionQueries && Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
                 val key = listOf(spec.id, sessionShape(request), previewSize, rung, stillPlan, format).toString()
                 sessionAnswers.getOrPut(key) { supported(spec.id, request, previewSize, rung, stillPlan, format) }
@@ -1655,7 +1664,7 @@ class CameraEngine(context: Context) {
             if (rung.rawSet != null && confirmed != true) continue
             if (rung.raw50 && confirmed != true) continue
             // A rung with the analysis stream needs a size for it; without one the next rung (without analysis) is tried
-            val analysisSize = if (rung.analysis) analysisSize(spec, rung.range) ?: continue else null
+            val analysisSize = if (rung.analysis) analysisSize(spec, rung.range, rung.wideAnalysis) ?: continue else null
             var output: StillOutput? = null
             var video: VideoRecorder? = null
             var analysis: AnalysisOutput? = null
@@ -1765,7 +1774,7 @@ class CameraEngine(context: Context) {
         val preview = OutputConfiguration(ImageFormat.PRIVATE, Size(previewSize.width, previewSize.height), HardwareBuffer.USAGE_GPU_SAMPLED_IMAGE or HardwareBuffer.USAGE_COMPOSER_OVERLAY)
         preview.dynamicRangeProfile = profile
         val video = rung.video?.let { OutputConfiguration(ImageFormat.PRIVATE, Size(it.size.width, it.size.height), HardwareBuffer.USAGE_VIDEO_ENCODE).apply { dynamicRangeProfile = profile; timestampBase = OutputConfiguration.TIMESTAMP_BASE_MONOTONIC } }
-        val analysis = if (rung.analysis) analysisSize(request.camera, rung.range)?.let { size ->
+        val analysis = if (rung.analysis) analysisSize(request.camera, rung.range, rung.wideAnalysis)?.let { size ->
             val tenBit = rung.range == PictureRange.HLG
             OutputConfiguration(if (tenBit) ImageFormat.YCBCR_P010 else ImageFormat.YUV_420_888, Size(size.width, size.height)).apply { dynamicRangeProfile = profile }
         } else null
@@ -1917,10 +1926,20 @@ class CameraEngine(context: Context) {
         motion?.let { builder.addTarget(it.surface) }
     }
 
-    /** The analysis stream's size: the smallest 4:3 at least 640 wide (QR codes need the detail), in 10 bits next to an HLG preview. */
-    private fun analysisSize(spec: CameraSpec, range: PictureRange): PixelSize? =
+    /**
+     * The analysis stream's size: the smallest 4:3 at least [ANALYSIS_WIDE] across ([wide]) or [ANALYSIS_WIDTH] (QR codes need the detail), in 10 bits next
+     * to an HLG preview. The larger one is none where the camera has nothing between [ANALYSIS_WIDE] and [ANALYSIS_WIDE_MAX] (a full-sensor frame with every
+     * preview frame would cost memory, the analysis' time and maybe the frame rate, which a session's confirmation doesn't say) or it is the small one
+     * anyway (the same rung twice); its rung is skipped then.
+     */
+    private fun analysisSize(spec: CameraSpec, range: PictureRange, wide: Boolean = false): PixelSize? {
+        val sizes = if (range == PictureRange.HLG) spec.p010 else spec.yuv
         // 4:3 only: the frame must cover whatever the preview shows (the QR corners and the glass are mapped from it)
-        Sizes.analysis(if (range == PictureRange.HLG) spec.p010 else spec.yuv, minWidth = ANALYSIS_WIDTH)?.takeIf { Sizes.near(it, Aspect.FOUR_THREE) }
+        fun smallest(minWidth: Int) = Sizes.analysis(sizes, minWidth = minWidth)?.takeIf { Sizes.near(it, Aspect.FOUR_THREE) }
+        val small = smallest(ANALYSIS_WIDTH)
+        if (!wide) return small
+        return smallest(ANALYSIS_WIDE)?.takeIf { it.width <= ANALYSIS_WIDE_MAX && it != small }
+    }
 
     /** Who reads the analysis frames (QR codes, the finder glass); called on the analysis thread, the frame valid only during the call. */
     @Volatile
@@ -2707,6 +2726,10 @@ class CameraEngine(context: Context) {
         const val LOCK_MAX_WAIT_MS = 800L
         const val SILENCE_CHECK_MS = 500L
         const val ANALYSIS_WIDTH = 640
+
+        /** The analysis stream's larger size, wanted first (QR codes on badges and screens a little further away), and the most it may be. */
+        const val ANALYSIS_WIDE = 1280
+        const val ANALYSIS_WIDE_MAX = 1920
         const val ANALYSIS_BUFFERS = 4
         const val PRECAPTURE_MAX_MS = 1_500L
         const val PRECAPTURE_POLL_MS = 16L

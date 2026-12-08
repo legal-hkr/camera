@@ -1777,9 +1777,7 @@ class ViewfinderViewModel(app: Application) : AndroidViewModel(app) {
                     val clipping = if (wantMotion) async { engine.motionClip(photo) } else null
                     val uri = try {
                         val saved = try {
-                            // The tests' note (D35, until v0.4.0's release): why Photo's photo is the camera's own
-                            val why = if (photoMode) mapOf(ExifInterface.TAG_USER_COMMENT to "hal: ${photo.notSeries ?: notOwn ?: "no series"}") else null
-                            media.savePhoto(photo.bytes, photo.takenAt, photo.crop, mirror, photo.longExposureNs, tags = why)?.also {
+                            media.savePhoto(photo.bytes, photo.takenAt, photo.crop, mirror, photo.longExposureNs)?.also {
                                 // Its DNG beside it, named as the photo (after it: the thumbnail shows the photo at once); none without the photo
                                 photo.raw?.let { raw -> if (media.saveRaw(raw, photo.takenAt) == null) _dngNotSaved.tryEmit(Unit) }
                             }
