@@ -67,7 +67,7 @@ cd camera
 
 Set the Android SDK path in `local.properties` (`sdk.dir=…`) first. Unit tests run with `./gradlew test`.
 
-The repository also holds `:diag` (Camera diagnostics, `sh.hnet.camera.diag`), a separate tool that reads what the phone’s cameras offer and tests it with real captures, and `:capabilities`, the capability detection both apps share. The diagnostics app is not released.
+The repository also holds `:diag` (Camera diagnostics, `sh.hnet.camera.diag`), a separate tool that reads what the phone’s cameras offer and tests it with real captures, `:capabilities`, the capability detection both apps share, and `:processing`, the photo processing on the GPU (OpenGL ES 3.1) both apps use. The diagnostics app is not released.
 
 ## Contributing
 
@@ -92,4 +92,6 @@ Development happens on [git.hnet.sh](https://git.hnet.sh/hkr/camera). The [GitHu
 - QR codes are read with [zxing-cpp](https://github.com/zxing-cpp/zxing-cpp), available under the [Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0)
 - Photo processing demosaics with Ratio Corrected Demosaicing (RCD) by Luis Sanz Rodríguez and Ingo Weyrich, ported from [RawTherapee](https://github.com/RawTherapee/RawTherapee)’s `rtengine/rcd_demosaic.cc`, available under the [GPL-3.0](https://www.gnu.org/licenses/gpl-3.0.en.html)
 - Photo processing merges a series with the method of “Handheld Multi-Frame Super-Resolution” by Bartlomiej Wronski, Ignacio Garcia-Dorado, Manfred Ernst, Damien Kelly, Michael Krainin, Chia-Kai Liang, Marc Levoy and Peyman Milanfar (SIGGRAPH 2019), with the parameters and details of [Jamy Lafenetre’s implementation](https://github.com/Jamy-L/Handheld-Multi-Frame-Super-Resolution), available under the [MIT License](https://opensource.org/licenses/MIT)
+- Photo processing aligns the frames of a series coarse to fine, tile by tile, as described in “Burst photography for high dynamic range and low-light imaging on mobile cameras” by Samuel W. Hasinoff, Dillon Sharlet, Ryan Geiss, Andrew Adams, Jonathan T. Barron, Florian Kainz, Jiawen Chen and Marc Levoy (SIGGRAPH Asia 2016)
+- Photo processing matches colors in [Oklab](https://bottosson.github.io/posts/oklab/) by Björn Ottosson, available in the public domain or under the [MIT License](https://opensource.org/licenses/MIT)
 - [Claude](https://claude.ai) by Anthropic – AI assistant that provided valuable support during the development process, helping with code implementation, architecture decisions, and documentation

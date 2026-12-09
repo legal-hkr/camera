@@ -30,26 +30,32 @@ import sh.hnet.camera.ui.components.settingsRowColors
 /** A license a shipped component comes under. */
 private enum class License { APACHE, MIT, GPL }
 
+/** A shipped component, its license, and the license's text as the component gives it (its own copyright line), where the app shows it. */
+private class Component(val name: String, val license: License, val text: Int? = null)
+
 /**
  * What ships in the app and under which license (checked against the release runtime classpath;
  * update when a dependency is added), and the authors whose work the app's own code is ported from:
  * all Apache 2.0 but RCD, the photo processing's demosaicing, ported from RawTherapee's
- * `rtengine/rcd_demosaic.cc` (GPL-3.0, as the app), and Jamy Lafenetre's implementation of the
- * handheld multi-frame merge, whose parameters and details the photo processing follows (MIT).
+ * `rtengine/rcd_demosaic.cc` (GPL-3.0, as the app), Jamy Lafenetre's implementation of the
+ * handheld multi-frame merge, whose parameters and details the photo processing follows (MIT), and
+ * Björn Ottosson's Oklab, the color space of the photo processing's color grid (public domain or
+ * MIT, its matrices taken under MIT).
  */
 private val COMPONENTS = listOf(
-    "AndroidX (Jetpack Compose, Material 3, Navigation 3, DataStore, Lifecycle, Activity, Core, ExifInterface)" to License.APACHE,
-    "zxing-cpp" to License.APACHE,
-    "Ratio Corrected Demosaicing (Luis Sanz Rodríguez, Ingo Weyrich; RawTherapee)" to License.GPL,
-    "Handheld Multi-Frame Super-Resolution (Jamy Lafenetre)" to License.MIT,
-    "Kotlin" to License.APACHE,
-    "kotlinx.coroutines" to License.APACHE,
-    "kotlinx.serialization" to License.APACHE,
-    "Guava" to License.APACHE,
-    "Okio" to License.APACHE,
-    "JSpecify" to License.APACHE,
-    "JetBrains Java Annotations" to License.APACHE,
-    "Material Symbols" to License.APACHE,
+    Component("AndroidX (Jetpack Compose, Material 3, Navigation 3, DataStore, Lifecycle, Activity, Core, ExifInterface)", License.APACHE, R.raw.apache_license_2_0),
+    Component("zxing-cpp", License.APACHE, R.raw.apache_license_2_0),
+    Component("Ratio Corrected Demosaicing (Luis Sanz Rodríguez, Ingo Weyrich; RawTherapee)", License.GPL),
+    Component("Handheld Multi-Frame Super-Resolution (Jamy Lafenetre)", License.MIT, R.raw.mit_license_handheld_sr),
+    Component("Oklab (Björn Ottosson)", License.MIT, R.raw.mit_license_oklab),
+    Component("Kotlin", License.APACHE, R.raw.apache_license_2_0),
+    Component("kotlinx.coroutines", License.APACHE, R.raw.apache_license_2_0),
+    Component("kotlinx.serialization", License.APACHE, R.raw.apache_license_2_0),
+    Component("Guava", License.APACHE, R.raw.apache_license_2_0),
+    Component("Okio", License.APACHE, R.raw.apache_license_2_0),
+    Component("JSpecify", License.APACHE, R.raw.apache_license_2_0),
+    Component("JetBrains Java Annotations", License.APACHE, R.raw.apache_license_2_0),
+    Component("Material Symbols", License.APACHE, R.raw.apache_license_2_0),
 )
 
 /**
@@ -59,7 +65,8 @@ private val COMPONENTS = listOf(
 @Composable
 fun LicensesScreen(onBack: () -> Unit, onOpenGpl: () -> Unit) {
     val resources = LocalResources.current
-    var showing by rememberSaveable { mutableStateOf<License?>(null) }
+    // The component whose license is shown (its place in the list)
+    var showing by rememberSaveable { mutableStateOf<Int?>(null) }
     val apache = stringResource(R.string.label_apache_license)
     val mit = stringResource(R.string.label_mit_license)
     val gpl = stringResource(R.string.label_about_license_name)
@@ -70,28 +77,26 @@ fun LicensesScreen(onBack: () -> Unit, onOpenGpl: () -> Unit) {
     }
     SettingsPage(title = stringResource(R.string.label_licenses), onBack = onBack) {
         SettingsGroup {
-            COMPONENTS.forEach { (name, kind) ->
+            COMPONENTS.forEachIndexed { index, component ->
                 row { shapes ->
                     SegmentedListItem(
-                        onClick = { if (kind == License.GPL) onOpenGpl() else showing = kind },
+                        onClick = { if (component.license == License.GPL) onOpenGpl() else showing = index },
                         shapes = shapes,
                         colors = settingsRowColors(),
-                        supportingContent = { Text(nameOf(kind)) },
+                        supportingContent = { Text(nameOf(component.license)) },
                     ) {
-                        Text(name)
+                        Text(component.name)
                     }
                 }
             }
         }
     }
-    showing?.let { kind ->
-        val licenseText = remember(resources, kind) {
-            val raw = if (kind == License.MIT) R.raw.mit_license_handheld_sr else R.raw.apache_license_2_0
-            resources.openRawResource(raw).bufferedReader().use { it.readText() }
-        }
+    showing?.let { COMPONENTS.getOrNull(it) }?.let { component ->
+        val raw = component.text ?: return@let
+        val licenseText = remember(resources, raw) { resources.openRawResource(raw).bufferedReader().use { it.readText() } }
         AlertDialog(
             onDismissRequest = { showing = null },
-            title = { Text(nameOf(kind)) },
+            title = { Text(nameOf(component.license)) },
             text = {
                 SelectionContainer(Modifier.heightIn(max = 480.dp).verticalScroll(rememberScrollState())) {
                     Text(licenseText, style = MaterialTheme.typography.bodySmall)
