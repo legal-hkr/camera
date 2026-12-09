@@ -151,7 +151,7 @@ class MotionBuffer(size: PixelSize, hdr: Boolean, private val cacheDir: File) {
                 }
                 muxer.stop()
             } finally {
-                runCatching { muxer.release() }
+                val _ = runCatching { muxer.release() }
             }
             MotionClip(file.readBytes(), (shotUs - first).coerceAtLeast(0))
         } catch (e: Exception) {
@@ -167,9 +167,9 @@ class MotionBuffer(size: PixelSize, hdr: Boolean, private val cacheDir: File) {
         if (released) return
         released = true
         handler.post {
-            runCatching { codec.stop() }
-            runCatching { codec.release() }
-            runCatching { surface.release() }
+            val _ = runCatching { codec.stop() }
+            val _ = runCatching { codec.release() }
+            val _ = runCatching { surface.release() }
             synchronized(lock) { frames.clear() }
             thread.quitSafely()
         }

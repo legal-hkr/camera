@@ -107,7 +107,7 @@ class PhoneStates(private val context: Context, private val scope: CoroutineScop
         watching = false
         power.removeThermalStatusListener(thermal)
         audio.removeOnModeChangedListener(mode)
-        runCatching { context.unregisterReceiver(battery) }
+        val _ = runCatching { context.unregisterReceiver(battery) }
         storageJob?.cancel()
         storageJob = null
     }

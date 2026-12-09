@@ -198,7 +198,7 @@ class VideoRecorder(val format: VideoFormat, private val audioManager: AudioMana
             return true
         } catch (e: Exception) {
             Log.w(TAG, "Recording didn't start: ${e.javaClass.simpleName}")
-            runCatching { codec.release() }
+            val _ = runCatching { codec.release() }
             if (!retired) prepared = runCatching { prepare() }.getOrNull()
             return false
         }
@@ -222,11 +222,11 @@ class VideoRecorder(val format: VideoFormat, private val audioManager: AudioMana
         val take = take ?: return@withContext false
         this@VideoRecorder.take = null
         stopWatching()
-        runCatching { take.codec.signalEndOfInputStream() }
+        val _ = runCatching { take.codec.signalEndOfInputStream() }
         withTimeoutOrNull(FINISH_TIMEOUT_MS) { take.video.await() }
         take.sound?.stop()
-        runCatching { take.codec.stop() }
-        runCatching { take.codec.release() }
+        val _ = runCatching { take.codec.stop() }
+        val _ = runCatching { take.codec.release() }
         if (!retired) prepared = runCatching { prepare() }.getOrNull()
         val saved = take.muxer.finish()
         take.muxer.target.close(saved)
@@ -236,7 +236,7 @@ class VideoRecorder(val format: VideoFormat, private val audioManager: AudioMana
     /** The session is closing: the prepared encoder goes now (a new session's may need the hardware at once), and no other is prepared. */
     fun retire() {
         retired = true
-        runCatching { prepared?.codec?.release() }
+        val _ = runCatching { prepared?.codec?.release() }
         prepared = null
     }
 
@@ -254,7 +254,7 @@ class VideoRecorder(val format: VideoFormat, private val audioManager: AudioMana
     }
 
     private fun releaseSurface() {
-        runCatching { surface.release() }
+        val _ = runCatching { surface.release() }
         thread.quitSafely()
     }
 
@@ -403,8 +403,8 @@ private class Mux(val target: VideoTarget, orientation: Int, location: Pair<Doub
             ok = runCatching { muxer.stop() }.isSuccess && written > 0
         }
         // A muxer never started (or whose stop failed) must not be stopped again by release
-        runCatching { muxer.release() }
-        runCatching { target.file.close() }
+        val _ = runCatching { muxer.release() }
+        val _ = runCatching { target.file.close() }
         return ok
     }
 
@@ -519,13 +519,13 @@ private class AudioCapture(private val timeline: PauseTimeline, private val muxe
     fun stop() {
         running = false
         // Stopping the recording also ends a read waiting for sound
-        runCatching { record.stop() }
+        val _ = runCatching { record.stop() }
         worker.join(JOIN_MS)
-        runCatching { record.release() }
+        val _ = runCatching { record.release() }
         // A thread that didn't end in time may still use the encoder: it is left to the process rather than released under it
         if (!worker.isAlive) {
-            runCatching { encoder.stop() }
-            runCatching { encoder.release() }
+            val _ = runCatching { encoder.stop() }
+            val _ = runCatching { encoder.release() }
         }
     }
 

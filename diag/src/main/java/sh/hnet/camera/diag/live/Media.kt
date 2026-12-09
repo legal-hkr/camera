@@ -169,10 +169,10 @@ class SurfaceEncoder(spec: VideoSpec, thread: CameraThread, private val output: 
     }
 
     fun abort() {
-        runCatching { codec.release() }
-        runCatching { surface.release() }
-        runCatching { muxer?.release() }
-        runCatching { output?.close() }
+        val _ = runCatching { codec.release() }
+        val _ = runCatching { surface.release() }
+        val _ = runCatching { muxer?.release() }
+        val _ = runCatching { output?.close() }
     }
 
     /** Frame rate and the largest gap between frames, from the presentation times. */

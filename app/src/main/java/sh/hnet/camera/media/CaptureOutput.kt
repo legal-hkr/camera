@@ -110,7 +110,7 @@ class CaptureOutput(private val context: Context) {
         val temp = File.createTempFile("photo", ".jpg", context.cacheDir)
         return try {
             temp.writeBytes(edited.bytes)
-            runCatching { ParcelFileDescriptor.open(temp, ParcelFileDescriptor.MODE_READ_WRITE).use { StillCrop.copyExif(photo.bytes, it, edited.size) } }
+            val _ = runCatching { ParcelFileDescriptor.open(temp, ParcelFileDescriptor.MODE_READ_WRITE).use { StillCrop.copyExif(photo.bytes, it, edited.size) } }
             temp.readBytes()
         } finally {
             temp.delete()

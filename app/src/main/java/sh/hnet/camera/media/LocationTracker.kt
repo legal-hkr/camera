@@ -42,7 +42,7 @@ class LocationTracker(context: Context) {
         // The platform's fused provider where the phone has one, else GPS and the network's together
         val providers = if (manager.hasProvider(LocationManager.FUSED_PROVIDER)) listOf(LocationManager.FUSED_PROVIDER) else listOf(LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER).filter { manager.hasProvider(it) }
         for (provider in providers) {
-            runCatching { manager.requestLocationUpdates(provider, request, executor, listener) }
+            val _ = runCatching { manager.requestLocationUpdates(provider, request, executor, listener) }
             runCatching { manager.getLastKnownLocation(provider) }.getOrNull()?.let { last ->
                 val known = _fix.value
                 if (known == null || last.elapsedRealtimeNanos > known.elapsedRealtimeNanos) _fix.value = last
@@ -53,7 +53,7 @@ class LocationTracker(context: Context) {
 
     fun stop() {
         if (!listening) return
-        runCatching { manager.removeUpdates(listener) }
+        val _ = runCatching { manager.removeUpdates(listener) }
         listening = false
     }
 

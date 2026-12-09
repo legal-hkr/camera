@@ -52,7 +52,7 @@ class ProcessingService : Service() {
             // Ended also while the queue waits for the phone (heat, a low battery) with nothing on the GPU: its series wait safely on the storage, and the
             // processor starts the service again once the phone allows the work
             combine(processor.queued, processor.paused) { count, paused -> if (paused) 0 else count }.takeWhile { it > 0 }.collect { count ->
-                runCatching { startForeground(NOTIFICATION, notification(count), ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROCESSING) }
+                val _ = runCatching { startForeground(NOTIFICATION, notification(count), ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROCESSING) }
             }
             stopSelf(startId)
         }
