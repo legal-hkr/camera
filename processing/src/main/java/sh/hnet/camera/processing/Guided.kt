@@ -372,7 +372,8 @@ internal object Guided {
     fun provisionalGain(linear: FloatArray): Double {
         val n = linear.size / 3
         var logs = 0.0
-        for (i in 0 until n) logs += ln(max(luma(linear, i), FLOOR.toDouble()))
+        // A sample that isn't a number counts as the floor (one NaN would make the whole copy NaN)
+        for (i in 0 until n) logs += ln(luma(linear, i).takeIf { it.isFinite() }?.let { max(it, FLOOR.toDouble()) } ?: FLOOR.toDouble())
         return 0.18 / exp(logs / max(n, 1))
     }
 
@@ -1253,7 +1254,8 @@ internal object Guided {
             val rough = full.best((-3..3).map { fine.scale + it * base * 0.004 }) ?: return null
             val best = full.best((-3..3).map { rough.scale + it * base * 0.001 }) ?: return null
             // A weak or edge-of-range peak: not the same picture
-            if (best.score < MIN_SCORE) return null
+            // A score that isn't a number (NaN from the copies) is no match either
+            if (!(best.score >= MIN_SCORE)) return null
             return Placement(guide, fullWidth, fullHeight, best.scale, best.tx, best.ty, best.score, best.scale / base)
         }
 
@@ -1314,7 +1316,7 @@ internal object Guided {
 
             /** The best of [scales], each correlated on its own thread of the common pool (they share only our transform, read only). */
             fun best(scales: List<Double>): Candidate? =
-                scales.parallelStream().map { at(it) }.toList().filterNotNull().maxByOrNull { it.score }
+                scales.parallelStream().map { at(it) }.toList().filterNotNull().filter { it.score.isFinite() }.maxByOrNull { it.score }
 
             private fun at(scale: Double): Candidate? {
                 val re = DoubleArray(n * n)

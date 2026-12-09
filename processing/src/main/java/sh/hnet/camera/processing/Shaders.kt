@@ -60,15 +60,17 @@ float saturatedShare(vec3 q) {
 }
 """
 
-    /** Copies a texture's texels into a storage buffer (for reading back). */
+    /** Copies a band of a texture's rows ([rows] from [firstRow]) into a storage buffer (for reading back). */
     const val READ_BACK = HEAD + GRID + """
 layout(binding = 0) uniform sampler2D src;
 layout(std430, binding = 0) writeonly buffer Out { vec4 v[]; } outs;
+uniform int firstRow;
+uniform int rows;
 void main() {
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
     ivec2 s = textureSize(src, 0);
-    if (p.x >= s.x || p.y >= s.y) return;
-    outs.v[p.y * s.x + p.x] = texelFetch(src, p, 0);
+    if (p.x >= s.x || p.y >= rows || p.y + firstRow >= s.y) return;
+    outs.v[p.y * s.x + p.x] = texelFetch(src, ivec2(p.x, p.y + firstRow), 0);
 }
 """
 
@@ -716,6 +718,7 @@ void main() {
     int r = taps / 2;
     int yy = min(y, size.y - 1);
     for (int k = lx; k < 64 + 2 * r; k += 64) line[ly][k] = texelFetch(src, ivec2(mirror(x0 - r + k, size.x), yy), 0);
+    memoryBarrierShared();
     barrier();
     int x = x0 + lx;
     if (x < size.x && y < size.y) {
@@ -742,6 +745,7 @@ void main() {
     int r = taps / 2;
     int xx = min(x, size.x - 1);
     for (int k = ly; k < 64 + 2 * r; k += 64) column[k][lx] = texelFetch(src, ivec2(xx, mirror(y0 - r + k, size.y)), 0);
+    memoryBarrierShared();
     barrier();
     int y = y0 + ly;
     if (x < size.x && y < size.y) {
@@ -1465,6 +1469,7 @@ void main() {
         float y = max(dot(texelFetch(display, q, 0).rgb, LUMA), 1e-4);
         sMoments[k / 20][k % 20] = vec2(y, y * y);
     }
+    memoryBarrierShared();
     barrier();
     for (int k = index; k < 320; k += 256) {
         int r = k / 16;
@@ -1473,6 +1478,7 @@ void main() {
         for (int d = 0; d < 5; d++) sum += sMoments[r][c + d];
         sRows[r][c] = sum / 5.0;
     }
+    memoryBarrierShared();
     barrier();
     ivec2 local = ivec2(gl_LocalInvocationID.xy);
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
@@ -1511,6 +1517,7 @@ void main() {
         ivec2 q = ivec2(mirror(origin.x + k % 20, size.x), mirror(origin.y + k / 20, size.y));
         sCoefficients[k / 20][k % 20] = texelFetch(coefficients, q, 0).xy;
     }
+    memoryBarrierShared();
     barrier();
     for (int k = index; k < 320; k += 256) {
         int r = k / 16;
@@ -1519,6 +1526,7 @@ void main() {
         for (int d = 0; d < 5; d++) sum += sCoefficients[r][c + d];
         sRows[r][c] = sum / 5.0;
     }
+    memoryBarrierShared();
     barrier();
     ivec2 local = ivec2(gl_LocalInvocationID.xy);
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
@@ -1839,22 +1847,26 @@ void main() {
             }
         }
     }
+    memoryBarrierShared();
     barrier();
     for (int c = 0; c < 3; c++) {
         if (i < tile && j < tile) sCandidate[c][j][i] = alternateAt(origin + ivec2(i, j) + sStarts[c]);
     }
+    memoryBarrierShared();
     barrier();
     if (index < 3) {
         float sum = 0.0;
         for (int y = 0; y < tile; y++) for (int x = 0; x < tile; x++) sum += distance1(sCandidate[index][y][x], sRef[y][x]);
         sCost[index] = sum;
     }
+    memoryBarrierShared();
     barrier();
     if (index == 0) {
         int best = 0;
         for (int c = 1; c < 3; c++) if (sCost[c] < sCost[best]) best = c;
         sPrior = hasPrior != 0 ? sStarts[best] : ivec2(0);
     }
+    memoryBarrierShared();
     barrier();
     int span = tile + 2 * radius;
     ivec2 corner = origin + sPrior - ivec2(radius);
@@ -1863,6 +1875,7 @@ void main() {
         int wx = k - wy * span;
         sWindow[wy][wx] = alternateAt(corner + ivec2(wx, wy));
     }
+    memoryBarrierShared();
     barrier();
     int size = 2 * radius + 1;
     if (index < size * size) {
@@ -1872,6 +1885,7 @@ void main() {
         for (int y = 0; y < tile; y++) for (int x = 0; x < tile; x++) sum += distance1(sWindow[y + oy][x + ox], sRef[y][x]);
         sCost[index] = sum;
     }
+    memoryBarrierShared();
     barrier();
     if (index == 0 && inside) {
         int bestIndex = 0;
@@ -1944,12 +1958,14 @@ void main() {
     float gx = gradientAt(q, ivec2(1, 0), planeSize.x);
     float gy = gradientAt(q, ivec2(0, 1), planeSize.y);
     sSums[j][i] = vec4(gx * gx, gy * gy, gx * gy, value);
+    memoryBarrierShared();
     barrier();
     if (i == 0) {
         vec4 s = vec4(0.0);
         for (int x = 0; x < 16; x++) s += sSums[j][x];
         sRows[j] = s;
     }
+    memoryBarrierShared();
     barrier();
     if (index == 0) {
         vec4 h = vec4(0.0);
@@ -1960,6 +1976,7 @@ void main() {
         sSystem = vec4(h.xyz, h.x * h.y - h.z * h.z);
         sFlow = texelFetch(shifts, ivec2(t.x, t.y + row), 0).xy;
     }
+    memoryBarrierShared();
     barrier();
     vec4 system = sSystem;
     vec2 flow = sFlow;
@@ -1971,12 +1988,14 @@ void main() {
         float e = sampleAlternate(vec2(at) + flow.yx) - value;
         sSums[j][i] = vec4(gx * e, gy * e, 0.0, 0.0);
     }
+    memoryBarrierShared();
     barrier();
     if (i == 0) {
         vec4 s = vec4(0.0);
         for (int x = 0; x < 16; x++) s += sSums[j][x];
         sRows[j] = s;
     }
+    memoryBarrierShared();
     barrier();
     if (index == 0) {
         vec2 b = vec2(0.0);
@@ -1987,6 +2006,7 @@ void main() {
             sFlow = flow - vec2(clamp(dy, -1.0, 1.0), clamp(dx, -1.0, 1.0));
         }
     }
+    memoryBarrierShared();
     barrier();
     flow = sFlow;
 """

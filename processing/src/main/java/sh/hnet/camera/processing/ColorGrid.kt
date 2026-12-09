@@ -56,19 +56,20 @@ internal object ColorGrid {
         doubleArrayOf(0.0259040371, 0.7827717662, -0.8086757660),
     )
 
-    fun shape(w: Int, h: Int): Pair<Int, Int> = (CELLS * h / max(h, w) + 1) to (CELLS * w / max(h, w) + 1)
+    /** At least 2 cells along each side (a picture of an extreme shape would give 1, and no cell to blend with). */
+    fun shape(w: Int, h: Int): Pair<Int, Int> = (CELLS * h / max(h, w) + 1).coerceAtLeast(2) to (CELLS * w / max(h, w) + 1).coerceAtLeast(2)
 
-    /** Display sRGB (three values a pixel) to Oklab. */
-    fun oklab(rgb: FloatArray): DoubleArray {
+    /** Display sRGB (three values a pixel) to Oklab (in single precision: two of them for a quarter-size picture are 19 MB, not 38). */
+    fun oklab(rgb: FloatArray): FloatArray {
         val n = rgb.size / 3
-        val out = DoubleArray(n * 3)
+        val out = FloatArray(n * 3)
         Stats.parallel((n + 4095) / 4096) { block ->
             val lin = DoubleArray(3)
             val lms = DoubleArray(3)
             for (i in block * 4096 until min(n, (block + 1) * 4096)) {
                 for (c in 0 until 3) lin[c] = linear(rgb[i * 3 + c].coerceIn(0f, 1f).toDouble())
                 for (r in 0 until 3) lms[r] = cbrt(max(M1[r][0] * lin[0] + M1[r][1] * lin[1] + M1[r][2] * lin[2], 0.0))
-                for (r in 0 until 3) out[i * 3 + r] = M2[r][0] * lms[0] + M2[r][1] * lms[1] + M2[r][2] * lms[2]
+                for (r in 0 until 3) out[i * 3 + r] = (M2[r][0] * lms[0] + M2[r][1] * lms[1] + M2[r][2] * lms[2]).toFloat()
             }
         }
         return out
@@ -90,7 +91,7 @@ internal object ColorGrid {
         Stats.parallel(h) { y ->
             for (x in 0 until w) {
                 val i = y * w + x
-                fun l(xx: Int, yy: Int): Double = lo[(reflect(yy, h) * w + reflect(xx, w)) * 3]
+                fun l(xx: Int, yy: Int): Double = lo[(reflect(yy, h) * w + reflect(xx, w)) * 3].toDouble()
                 val dx = (l(x + 1, y - 1) - l(x - 1, y - 1) + 2 * (l(x + 1, y) - l(x - 1, y)) + l(x + 1, y + 1) - l(x - 1, y + 1)) / 8
                 val dy = (l(x - 1, y + 1) - l(x - 1, y - 1) + 2 * (l(x, y + 1) - l(x, y - 1)) + l(x + 1, y + 1) - l(x + 1, y - 1)) / 8
                 val g = hypot(dx, dy)
@@ -101,8 +102,8 @@ internal object ColorGrid {
         val identity = DoubleArray(12).also { it[0] = 1.0; it[4] = 1.0; it[8] = 1.0 }
         var a = DoubleArray(cells * 12) { identity[it % 12] }
         val robust = DoubleArray(w * h) { 1.0 }
-        // The normal equations' rows spread over the cores, each band its own sums (10 of X'X's 16 and X'Y's 12 a cell: about 4 MB a band)
-        val bands = Runtime.getRuntime().availableProcessors().coerceIn(1, 8)
+        // The normal equations' rows spread over the cores, each band its own sums (10 of X'X's 16 and X'Y's 12 a cell: about 4 MB a band, at most four: the Java heap is shared with the rest of the development)
+        val bands = Runtime.getRuntime().availableProcessors().coerceIn(1, 4)
         val parts = Array(bands) { DoubleArray(cells * 22) }
         for (it in 0..ITERATIONS) {
             if (it > 0) {
@@ -195,18 +196,18 @@ internal object ColorGrid {
     }
 
     /** Pixel [i]'s 24 cells (4 places × 2 lightness bins × 3 hue bins) and their weights; returns how many. */
-    private fun corners(lab: DoubleArray, i: Int, x: Int, y: Int, w: Int, h: Int, gy: Int, gx: Int, idx: IntArray, wts: DoubleArray): Int {
+    private fun corners(lab: FloatArray, i: Int, x: Int, y: Int, w: Int, h: Int, gy: Int, gx: Int, idx: IntArray, wts: DoubleArray): Int {
         val fy = ((y + 0.5f) / h * (gy - 1)).toDouble()
         val fx = ((x + 0.5f) / w * (gx - 1)).toDouble()
         val y0 = floor(fy).toInt().coerceIn(0, gy - 2)
         val x0 = floor(fx).toInt().coerceIn(0, gx - 2)
         val ty = fy - y0
         val tx = fx - x0
-        val lv = lab[i * 3].coerceIn(0.0, 1.0) * (L_BINS - 1)
+        val lv = lab[i * 3].toDouble().coerceIn(0.0, 1.0) * (L_BINS - 1)
         val l0 = floor(lv).toInt().coerceIn(0, L_BINS - 2)
         val tl = lv - l0
-        val a = lab[i * 3 + 1]
-        val b = lab[i * 3 + 2]
+        val a = lab[i * 3 + 1].toDouble()
+        val b = lab[i * 3 + 2].toDouble()
         val gray = (1 - hypot(a, b) / NEUTRAL_CHROMA).coerceIn(0.0, 1.0)
         val hv = ((atan2(b, a) / (2 * PI)) % 1.0 + 1.0) % 1.0 * HUES
         val h0 = floor(hv).toInt() % HUES
@@ -234,9 +235,9 @@ internal object ColorGrid {
     }
 
     /** How far pixel [i] of [lab] through the grid's transforms [a] (blended over its 24 cells) lands from [target] (Oklab distance). */
-    private fun residual(lab: DoubleArray, target: DoubleArray, a: DoubleArray, i: Int, x: Int, y: Int, w: Int, h: Int, gy: Int, gx: Int, idx: IntArray, wts: DoubleArray): Double {
+    private fun residual(lab: FloatArray, target: FloatArray, a: DoubleArray, i: Int, x: Int, y: Int, w: Int, h: Int, gy: Int, gx: Int, idx: IntArray, wts: DoubleArray): Double {
         val count = corners(lab, i, x, y, w, h, gy, gx, idx, wts)
-        val l = lab[i * 3]; val aa = lab[i * 3 + 1]; val bb = lab[i * 3 + 2]
+        val l = lab[i * 3].toDouble(); val aa = lab[i * 3 + 1].toDouble(); val bb = lab[i * 3 + 2].toDouble()
         var r = 0.0
         for (c in 0 until 3) {
             var v = 0.0

@@ -85,7 +85,7 @@ class Developer(private val cache: File? = null) : AutoCloseable {
         uploads = try {
             uploader.submit(Callable { Gpu(share = made, cache = cache) }).get()
         } catch (e: ExecutionException) {
-            runCatching { executor.submit { made.close() }.get() }
+            val _ = runCatching { executor.submit { made.close() }.get() }
             executor.shutdown()
             uploader.shutdown()
             throw e.cause ?: e
@@ -104,6 +104,7 @@ class Developer(private val cache: File? = null) : AutoCloseable {
      */
     fun series(count: Int, width: Int, height: Int): Series {
         require(count in 1..8) { "1 to 8 frames" }
+        require(accepts(width, height)) { "frames of $width × $height not developed here" }
         // The merge stacks the frames' quads (and the robustness of all but one) in one texture: on a GPU whose textures can't be that tall the series
         // holds as many frames as fit (the rest are refused by [Series.add])
         val fits = count.coerceAtMost((maxTextureSize / maxOf(height / 2, 1)).coerceAtLeast(1))
@@ -117,6 +118,13 @@ class Developer(private val cache: File? = null) : AutoCloseable {
             throw e
         }
     }
+
+    /**
+     * Whether frames of [width] × [height] can be developed here: at most [MAX_PIXELS] (the development holds about 50 bytes a pixel on the GPU – 600 MB
+     * at 12 Mpx; a 50 Mpx sensor's would take gigabytes and end the process rather than fail cleanly) and within the GPU's texture size.
+     */
+    fun accepts(width: Int, height: Int): Boolean =
+        width > 0 && height > 0 && width.toLong() * height <= MAX_PIXELS && width <= maxTextureSize && height <= maxTextureSize
 
     /** Series made and not yet developed or closed (each counted once). */
     private val waiting = java.util.concurrent.atomic.AtomicInteger()
@@ -156,20 +164,28 @@ class Developer(private val cache: File? = null) : AutoCloseable {
             require(rowStride >= width * 2 && rowStride % 2 == 0) { "row stride $rowStride" }
             // The upload reads the whole frame from the buffer: one too short would read past its end (a crash no catch can stop)
             require(samples.capacity() >= rowStride.toLong() * (height - 1) + width * 2) { "samples ${samples.capacity()} for $width × $height" }
-            onUploader {
-                // An error left by an earlier step of this context isn't this frame's (cleared, not blamed on it)
-                uploads.error()
-                uploads.uploadLayer(raws, layer, GLES30.GL_RED_INTEGER, GLES30.GL_UNSIGNED_SHORT, samples, alignment = 2, rowLength = rowStride / 2)
-                // A series is merged: its frame's pyramid now, while the next frame is still on its way
-                if (pyramidsNow) {
-                    val pyramid = Merge.pyramid(uploads, raws, layer, meta, width, height)
-                    synchronized(metas) { pyramids += pyramid }
+            val uploaded = onUploader {
+                // Closed meanwhile ([close] deletes it on this thread): its name may already be another texture's
+                if (raws.closed) return@onUploader false
+                try {
+                    // An error left by an earlier step of this context isn't this frame's (cleared, not blamed on it)
+                    uploads.error()
+                    uploads.uploadLayer(raws, layer, GLES30.GL_RED_INTEGER, GLES30.GL_UNSIGNED_SHORT, samples, alignment = 2, rowLength = rowStride / 2)
+                    // A series is merged: its frame's pyramid now, while the next frame is still on its way
+                    if (pyramidsNow) {
+                        val pyramid = Merge.pyramid(uploads, raws, layer, meta, width, height)
+                        synchronized(metas) { pyramids += pyramid }
+                    }
+                } finally {
+                    // Nothing of the series stays bound here (the developing context deletes it), whatever happened above
+                    uploads.unbind()
                 }
-                // Nothing of the series stays bound here (the developing context deletes it), finished before that context reads it
-                uploads.unbind()
+                // Finished before the developing context reads it
                 uploads.finish()
                 uploads.error().takeIf { it != GLES30.GL_NO_ERROR }?.let { error("frame not uploaded (GL 0x${Integer.toHexString(it)})") }
+                true
             }
+            if (!uploaded) return false
             synchronized(metas) { metas += meta }
             return true
         }
@@ -180,10 +196,12 @@ class Developer(private val cache: File? = null) : AutoCloseable {
         override fun close() {
             finished()
             val left = takePyramids()
-            if (!raws.closed || left.isNotEmpty()) runCatching {
-                onUploader {
-                    raws.close()
-                    left.flatten().forEach { it.close() }
+            if (!raws.closed || left.isNotEmpty()) {
+                val _ = runCatching {
+                    onUploader {
+                        raws.close()
+                        left.flatten().forEach { it.close() }
+                    }
                 }
             }
         }
@@ -212,10 +230,12 @@ class Developer(private val cache: File? = null) : AutoCloseable {
                     // A GL error (out of memory most likely) leaves a broken picture without an exception: a failure as any other
                     pass.run().also { check(it.stats["glError"] == 0.0) { "GL error 0x${Integer.toHexString(it.stats["glError"]?.toInt() ?: 0)}" } }
                 } catch (e: Throwable) {
-                    // Whatever the failed step left on the GPU goes now, not with the context
+                    // Whatever the failed step left on the GPU goes now, not with the context, and so does its error (the reference's pass mustn't fail
+                    // on it)
                     gpu.closeAll()
+                    gpu.error()
                     // The merge failed while the frames are still there: the reference alone (it was the sharpest of the first three, else the first)
-                    if (metas.size == 1 || series.raws.closed) throw e
+                    if (metas.size == 1 || series.raws.closed || e is NothingToDevelop) throw e
                     val layer = pass.reference ?: 0
                     try {
                         Pass(gpu, series.raws, listOf(metas[layer]), series.width, series.height, look, progress, layer = layer, guide = guide, keepUnguided = keepUnguided).run().also {
@@ -299,11 +319,14 @@ class Developer(private val cache: File? = null) : AutoCloseable {
         /** The warm-up's frames: big enough for every pyramid level and filter radius to be the real ones' kind. */
         const val WARM_WIDTH = 1024
         const val WARM_HEIGHT = 768
+
+        /** The largest frames developed here (a 12 Mpx sensor's with room; 16:9 and other lenses' sizes included). */
+        const val MAX_PIXELS = 20_000_000L
     }
 
     override fun close() {
-        runCatching { uploader.submit { uploads.close() }.get() }
-        runCatching { executor.submit { gpu.close() }.get() }
+        val _ = runCatching { uploader.submit { uploads.close() }.get() }
+        val _ = runCatching { executor.submit { gpu.close() }.get() }
         uploader.shutdown()
         executor.shutdown()
     }
@@ -341,6 +364,22 @@ private const val OWN_COLOR_BY_NOISE = 15f
  */
 private const val SATURATED_KEEP = 0.8f
 
+/** Whether an RGBA8 picture has any light at all (sampled; its alpha left out). */
+private fun anyLight(rgba: ByteBuffer): Boolean {
+    var i = 0
+    while (i < rgba.capacity()) {
+        if (i % 4 != 3 && rgba.get(i).toInt() != 0) return true
+        i += 997
+    }
+    return false
+}
+
+/** The largest gain the highlights may take: beyond it the frames are black (a covered lens), and the picture would be its noise. */
+private const val MAX_GAIN = 4096.0
+
+/** Frames with nothing to develop (black, or values that aren't numbers): the reference alone wouldn't have more, so no fallback is tried. */
+private class NothingToDevelop(message: String) : IllegalStateException(message)
+
 /**
  * One development, step by step; every texture is closed as soon as the next step has what it needs. [raws] holds the frames as 16-bit layers (closed once
  * merged); a single frame is its [layer].
@@ -365,6 +404,9 @@ private class Pass(
     /** How long the photo's side of the detail's fit took on its own thread (D49; put in the stats once awaited). */
     @Volatile
     private var detailPhotoMs = 0.0
+
+    /** The phone's photo whose side of the fits runs on other threads ([startDetailPhoto]). */
+    private var started: Phone? = null
 
     private var beforeDetail: ByteBuffer? = null
     private val stats = LinkedHashMap<String, Double>()
@@ -394,6 +436,15 @@ private class Pass(
         gpu.onAllocate = ::trackPeak
         try {
             return develop()
+        } catch (e: Throwable) {
+            // The photo's side prepared on other threads isn't waited for any more: its results not held (the fallback's pass may follow at once)
+            started?.let {
+                it.detailPhoto?.cancel(false)
+                it.gridPhoto?.cancel(false)
+                it.detailPhoto = null
+                it.gridPhoto = null
+            }
+            throw e
         } finally {
             gpu.onAllocate = null
         }
@@ -430,10 +481,14 @@ private class Pass(
         }
         stats["short"] = short
         stats["ratio"] = ratio
+        // A picture with nothing in it (the lens covered, broken metadata: NaN) isn't developed: the camera's own photo stays
+        if (!(short.isFinite() && ratio.isFinite() && short <= MAX_GAIN)) throw NothingToDevelop("no picture to develop (gain $short, ratio $ratio)")
 
         // D45 A: with the phone's photo of the moment the tones are its (a curve fitted to it); our own tone mapping only without one
-        val photo = guide?.let { timed("guideWaitMs") { it() } }
-        val phone = photo?.let { p -> timed("placeMs") { runCatching { placePhone(rgb, short, p) }.onFailure { stats["guideFailed"] = 1.0 }.getOrNull() } }
+        // A photo that can't be had (its decoding failed) is as none
+        val photo = guide?.let { timed("guideWaitMs") { runCatching { it() }.getOrNull() } }
+        // Placed as an optional step: a GL error in it (out of memory) leaves our own tones, not a failed development
+        val phone = photo?.let { p -> timed("placeMs") { optional({ listOfNotNull(placePhone(rgb, short, p)) })?.firstOrNull() } }
         var unguided: ByteBuffer? = null
         if (phone != null && keepUnguided) {
             // The diagnostics' comparison: our own development as well
@@ -462,7 +517,11 @@ private class Pass(
                     gpu.run(Shaders.TO_BYTES, cw, ch, samplers = listOf(f), images = listOf(it)) { ints("size", cw, ch) }
                     gpu.readRgba8(it)
                 }
-                rgba to (scene?.let { (blocks, curve) -> blocks.use { sceneGainMap(it, short, curve) } } ?: gainMap(f))
+                // The gain map from the scene (D46) where it can be made, else our own picture's
+                val fromScene = scene?.let { (blocks, curve) -> blocks.use { b -> optional({ sceneGainMap(b, short, curve) }) } }
+                // A picture with nothing in it (a GPU that lost its context reads back zeros) isn't a photo: the camera's own stays
+                if (!anyLight(rgba)) throw NothingToDevelop("nothing developed")
+                rgba to (fromScene ?: gainMap(f))
             }
         }
         mark("end")
@@ -711,6 +770,7 @@ private class Pass(
      * amplitudes don't depend on our picture – prepared on another thread while the GPU tones and finishes it.
      */
     private fun startDetailPhoto(phone: Phone, width: Int, height: Int) {
+        started = phone
         val fit = 1 shl Guided.FIT_SHIFT
         phone.detailPhoto = CompletableFuture.supplyAsync {
             val start = System.nanoTime()
@@ -857,7 +917,13 @@ private class Pass(
      * A step that can be done without: null when it throws (what it made is closed) or the GL reports an error of its own (an error from before it stays
      * the development's).
      */
-    private fun extra(step: () -> Texture): Texture? {
+    private fun extra(step: () -> Texture): Texture? = optional(step) { it.close() }
+
+    /**
+     * A step that may fail without failing the development: its exception or its GL error (out of memory, a program refused) gives null, what it made
+     * on the GPU is closed, and an error left from before it stays for the development's own check.
+     */
+    private fun <T : Any> optional(step: () -> T, discard: (T) -> Unit = {}): T? {
         val earlier = gpu.error()
         val before = gpu.open()
         val made = runCatching(step).onFailure {
@@ -868,7 +934,8 @@ private class Pass(
         if (earlier != GLES30.GL_NO_ERROR) gpu.restoreError(earlier)
         if (made != null && own != GLES30.GL_NO_ERROR) {
             stats["guideGlError"] = own.toDouble()
-            made.close()
+            discard(made)
+            (gpu.open() - before).forEach { it.close() }
             return null
         }
         return made
@@ -929,6 +996,8 @@ private class Pass(
         val sw = small.width
         val sh = small.height
         val photo = runCatching { phone.gridPhoto?.get() }.getOrNull()?.takeIf { it.width == sw && it.height == sh } ?: phone.placement.sample(sw, sh)
+        // Not held for the rest of the development (the Java heap is shared with the detail's fit)
+        phone.gridPhoto = null
         val grid = Guided.fitColorGrid(small.use { gpu.read(it, 3) }, photo, sw, sh)
         mark("guide: color grid")
         val bins = ColorGrid.L_BINS * (ColorGrid.HUES + 1)
@@ -1002,6 +1071,8 @@ private class Pass(
             stats["detailWaitMs"] = (fitStart - waitStart) / 1e6
             stats["detailPhotoMs"] = detailPhotoMs
             val tables = Guided.fitDetail(ours, detailPhoto)
+            // The photo's amplitudes not held for the rest of the development (about 20 MB of the Java heap)
+            phone.detailPhoto = null
             stats["detailFitMs"] = (System.nanoTime() - fitStart) / 1e6
             val cells = Guided.L_CENTERS.size * Guided.A_CENTERS.size
             // Each octave's mean gain and the smallest (below 1: less detail than ours), for the report

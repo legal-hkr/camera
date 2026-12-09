@@ -1,5 +1,7 @@
 package sh.hnet.camera.diag.live
 
+import android.hardware.camera2.params.SessionConfiguration
+import android.os.Build
 import android.graphics.ImageFormat
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraDevice
@@ -50,13 +52,22 @@ object GpuAlign {
         }
     }
 
+    /** The camera's own answer whether a session of [outputs] can run (Android 15+; nothing is configured). Null when it can't be asked. */
+    private fun confirmed(manager: CameraManager, id: String, outputs: List<OutputConfiguration>): Boolean? = runCatching {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.VANILLA_ICE_CREAM || !manager.isCameraDeviceSetupSupported(id)) return null
+        manager.getCameraDeviceSetup(id).isSessionConfigurationSupported(SessionConfiguration(SessionConfiguration.SESSION_REGULAR, outputs))
+    }.getOrNull()
+
     /** Two RAW frames of a running preview, as 16-bit samples row after row. */
     private suspend fun capture(manager: CameraManager, preview: PreviewHost, id: String, raw: Size, previewSizes: Array<Size>?): List<ByteBuffer> {
         val previewSize = Size(1920, 1080).takeIf { previewSizes?.contains(it) == true } ?: Size(1280, 720)
         val surface = preview.surface(previewSize)
         return manager.withCamera(id) { device, thread ->
             ImageQueue(imageReader(raw.width, raw.height, ImageFormat.RAW_SENSOR, 3), thread).use { queue ->
-                val session = device.session(listOf(OutputConfiguration(surface), OutputConfiguration(queue.reader.surface)), thread)
+                val outputs = listOf(OutputConfiguration(surface), OutputConfiguration(queue.reader.surface))
+                // Only a session the camera confirms where it can be asked (preview and RAW is a guaranteed set for a RAW camera, but the rule is one)
+                check(confirmed(manager, id, outputs) != false) { "session not confirmed" }
+                val session = device.session(outputs, thread)
                 try {
                     device.repeating(session, thread, listOf(surface))
                     delay(1500)

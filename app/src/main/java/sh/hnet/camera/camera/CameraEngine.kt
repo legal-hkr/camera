@@ -547,7 +547,6 @@ class CameraEngine(context: Context) {
         repeat()
     }
 
-    /** The flashlight in Video mode. */
     /** The optical stabilization off for a long exposure on a still phone, and on again after (where the camera can switch it). */
     fun setStabilizationOff(off: Boolean) = scope.launch {
         if (controls.stabilizationOff == off) return@launch
@@ -555,6 +554,7 @@ class CameraEngine(context: Context) {
         repeat()
     }
 
+    /** The flashlight in Video mode. */
     fun setTorch(on: Boolean) = scope.launch {
         controls = controls.copy(torch = on)
         repeat()
@@ -750,9 +750,9 @@ class CameraEngine(context: Context) {
             }
             if (notSeries == null && seriesOut != null) {
                 shootSeries(seriesOut, session, device, request, deviceRotation, series, { notSeries = it }, onShutter)?.let { return it }
-                // No series after all: the camera's own photo is taken next from the same reader, which the series' own still mustn't take from it
-                guiding?.cancel()
-                guiding = null
+                // No series after all: the camera's own photo is taken next from the same reader – the series' own still, already asked for, is
+                // taken by its own collector first (thrown away), or it could be taken for the photo (turned 0, without the place)
+                awaitGuide()
             }
             // Why a series asked for became the camera's own photo, for the log
             notSeries?.let { Log.i(TAG, "Camera's own photo instead of a series: $it") }
@@ -1372,7 +1372,7 @@ class CameraEngine(context: Context) {
         val surface = want.surface?.takeIf { want.surfaceSize == size }
         if (surface == null) {
             // No more preview into a surface that went away while Night photos are finished (the extension could fail them over it)
-            nightSession?.let { runCatching { it.stopRepeating() } }
+            nightSession?.let { val _ = runCatching { it.stopRepeating() } }
             awaitCapture()
             closeSession()
             return
@@ -1663,6 +1663,8 @@ class CameraEngine(context: Context) {
             // Photo's own processing, the default mode's: its raw streams only as the camera confirms them, whatever the lenses
             if (rung.rawSet != null && confirmed != true) continue
             if (rung.raw50 && confirmed != true) continue
+            // The larger analysis stream is no stream set the camera guarantees: only as it confirms it (the small one as before)
+            if (rung.wideAnalysis && confirmed != true) continue
             // A rung with the analysis stream needs a size for it; without one the next rung (without analysis) is tried
             val analysisSize = if (rung.analysis) analysisSize(spec, rung.range, rung.wideAnalysis) ?: continue else null
             var output: StillOutput? = null
@@ -1728,7 +1730,7 @@ class CameraEngine(context: Context) {
             // The world may have moved while the session was being made: the device lost, another request or surface wanted (only the aspect of a square cut
             // from 4:3 keeps it: the next reconcile just tells it)
             if (this.device !== device || deviceLost || desired.value.shape() != want.shape()) {
-                runCatching { made.close() }
+                val _ = runCatching { made.close() }
                 return false
             }
             session = made
@@ -1956,7 +1958,7 @@ class CameraEngine(context: Context) {
         init {
             reader.setOnImageAvailableListener({ r ->
                 val image = runCatching { r.acquireLatestImage() }.getOrNull() ?: return@setOnImageAvailableListener
-                image.use { frame -> if (analyzing === this) analyzer?.let { runCatching { it(AnalysisFrame(frame, tenBit, spec.sensorOrientation, spec.front)) } } }
+                image.use { frame -> if (analyzing === this) analyzer?.let { val _ = runCatching { it(AnalysisFrame(frame, tenBit, spec.sensorOrientation, spec.front)) } } }
             }, analysisHandler)
         }
 
@@ -2328,7 +2330,7 @@ class CameraEngine(context: Context) {
             return false
         }
         if (this.device !== device || deviceLost || desired.value.shape() != want.shape()) {
-            runCatching { made.close() }
+            val _ = runCatching { made.close() }
             return false
         }
         nightSession = made
@@ -2509,8 +2511,8 @@ class CameraEngine(context: Context) {
         recorder?.retire()
         // The motion photo's encoder too (the next session's may need the hardware at once)
         motion?.release()
-        runCatching { session?.close() }
-        runCatching { nightSession?.close() }
+        val _ = runCatching { session?.close() }
+        val _ = runCatching { nightSession?.close() }
         session = null
         nightSession = null
         postview = null
@@ -2531,7 +2533,7 @@ class CameraEngine(context: Context) {
 
     private fun closeDevice() {
         closeSession()
-        runCatching { device?.close() }
+        val _ = runCatching { device?.close() }
         device = null
     }
 
@@ -2649,7 +2651,7 @@ class CameraEngine(context: Context) {
                     throw e
                 } catch (e: Exception) {
                     Log.w(TAG, "Camera step failed: ${e.javaClass.simpleName}")
-                    runCatching { finishRecording() }
+                    val _ = runCatching { finishRecording() }
                     closeDevice()
                     failed(CameraDevice.StateCallback.ERROR_CAMERA_DEVICE)
                 }

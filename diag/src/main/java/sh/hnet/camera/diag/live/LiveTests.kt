@@ -977,7 +977,7 @@ class LiveTests(context: Context, private val preview: PreviewHost) {
                                                 val resending = if (resend) launch {
                                                     while (isActive) {
                                                         delay(100)
-                                                        runCatching { device.repeating(session, thread, repeatTargets) { previewControls() } }
+                                                        val _ = runCatching { device.repeating(session, thread, repeatTargets) { previewControls() } }
                                                     }
                                                 } else null
                                                 runCatching { stills.next(14_000) }.getOrNull().also { resending?.cancel() }
@@ -1444,18 +1444,30 @@ class LiveTests(context: Context, private val preview: PreviewHost) {
                 val profile = if (hlg) DynamicRangeProfiles.HLG10 else DynamicRangeProfiles.STANDARD
                 put(if (hlg) "hlg" else "sdr", probe {
                     manager.withCamera(id) { device, thread ->
+                        // The ring and the times are filled on the camera's thread and read (and the ring emptied) on the test's: every use under its lock
                         val ring = ArrayDeque<Image>()
+                        var ringClosed = false
                         val rawTimes = mutableListOf<Long>()
                         val raws = imageReader(raw.width, raw.height, ImageFormat.RAW_SENSOR, RING_BUFFERS)
                         raws.setOnImageAvailableListener({ r ->
                             val image = runCatching { r.acquireNextImage() }.getOrNull() ?: return@setOnImageAvailableListener
-                            rawTimes += image.timestamp
-                            ring.addLast(image)
-                            // One buffer always free for the camera
-                            while (ring.size > RING_BUFFERS - 1) ring.removeFirst().close()
+                            synchronized(rawTimes) { rawTimes += image.timestamp }
+                            synchronized(ring) {
+                                if (ringClosed) {
+                                    image.close()
+                                } else {
+                                    ring.addLast(image)
+                                    // One buffer always free for the camera
+                                    while (ring.size > RING_BUFFERS - 1) ring.removeFirst().close()
+                                }
+                            }
                         }, thread.handler)
                         val analysisTimes = mutableListOf<Long>()
-                        val analysis = analysisSize?.let { a -> imageReader(a.width, a.height, analysisFormat, 4).also { reader -> reader.setOnImageAvailableListener({ r -> runCatching { r.acquireLatestImage() }.getOrNull()?.use { analysisTimes += it.timestamp } }, thread.handler) } }
+                        val analysis = analysisSize?.let { a ->
+                            imageReader(a.width, a.height, analysisFormat, 4).also { reader ->
+                                reader.setOnImageAvailableListener({ r -> runCatching { r.acquireLatestImage() }.getOrNull()?.use { synchronized(analysisTimes) { analysisTimes += it.timestamp } } }, thread.handler)
+                            }
+                        }
                         val stills = ImageQueue(imageReader(still.width, still.height, stillFormat, 2), thread)
                         try {
                             val outputs = listOfNotNull(
@@ -1471,11 +1483,11 @@ class LiveTests(context: Context, private val preview: PreviewHost) {
                                 val failures = mutableListOf<String>()
                                 val watch = object : CameraCaptureSession.CaptureCallback() {
                                     override fun onCaptureCompleted(session: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult) {
-                                        if (request.tag == PREVIEW_TAG) result.get(CaptureResult.SENSOR_TIMESTAMP)?.let { previewTimes += it }
+                                        if (request.tag == PREVIEW_TAG) result.get(CaptureResult.SENSOR_TIMESTAMP)?.let { synchronized(previewTimes) { previewTimes += it } }
                                     }
 
                                     override fun onCaptureFailed(session: CameraCaptureSession, request: CaptureRequest, failure: CaptureFailure) {
-                                        if (failures.size < 5) failures += "${request.tag} reason ${failure.reason}"
+                                        synchronized(failures) { if (failures.size < 5) failures += "${request.tag} reason ${failure.reason}" }
                                     }
                                 }
                                 fun request(tag: String, vararg targets: Surface) = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
@@ -1519,14 +1531,17 @@ class LiveTests(context: Context, private val preview: PreviewHost) {
                                     put("photoMs", if (photo != null) JsonPrimitive(photoMs) else JsonPrimitive("none within 5 s"))
                                     put("thermalBefore", jsonOf(heatBefore))
                                     put("thermalAfter", jsonOf(heatAfter))
-                                    if (failures.isNotEmpty()) put("failures", JsonArray(failures.map { JsonPrimitive(it) }))
+                                    synchronized(failures) { if (failures.isNotEmpty()) put("failures", JsonArray(failures.map { JsonPrimitive(it) })) }
                                 }
                             } finally {
                                 session.close()
                             }
                         } finally {
-                            ring.forEach { it.close() }
-                            ring.clear()
+                            synchronized(ring) {
+                                ringClosed = true
+                                ring.forEach { it.close() }
+                                ring.clear()
+                            }
                             raws.close()
                             analysis?.close()
                             stills.close()

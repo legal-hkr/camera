@@ -304,7 +304,7 @@ private fun Viewfinder(viewModel: ViewfinderViewModel, entry: Entry, onOpenSetti
     // A burst's count and its frames being saved change many times a second: read as states where they are shown, here only whether there are any
     val burstCount = viewModel.burstCount.collectAsStateWithLifecycle()
     val burstsSaving = viewModel.burstsSaving.collectAsStateWithLifecycle()
-    val seriesQueued by viewModel.seriesQueued.collectAsStateWithLifecycle()
+    val seriesQueued = viewModel.seriesQueued.collectAsStateWithLifecycle()
     val bursting by remember { derivedStateOf { burstCount.value != null } }
     val saving by remember { derivedStateOf { burstsSaving.value > 0 } }
     val busy = engine.recording != null || ui.countdown != null || ui.motionWaiting > 0 || reviewing != null || ui.holdingStill || ui.processing > 0 || bursting || saving
@@ -313,7 +313,11 @@ private fun Viewfinder(viewModel: ViewfinderViewModel, entry: Entry, onOpenSetti
     // Use is what the user changes: not what the scene or the phone changes by itself (a dark scene's suggestion coming and going, a code found, progress)
     LaunchedEffect(ui.copy(rotation = 0, focus = null, nightSuggested = false, pointAtCode = false, gatherProgress = null, processing = 0), busy) { used() }
     // Back in front (the screen on again, back from another app): a use, so the hold starts over
-    LifecycleEventEffect(Lifecycle.Event.ON_START) { used() }
+    LifecycleEventEffect(Lifecycle.Event.ON_START) {
+        used()
+        // Photos still waiting for their development: their service again (it may have been refused in the background, or gone with a pause)
+        viewModel.keepProcessing()
+    }
     // The time of the last use read in the effect only: a touch mustn't recompose the whole viewfinder
     LaunchedEffect(busy) {
         if (busy) {
@@ -485,7 +489,16 @@ private fun Viewfinder(viewModel: ViewfinderViewModel, entry: Entry, onOpenSetti
     }
     LaunchedEffect(Unit) { viewModel.refused.collect { explain(tooHot) } }
     val photoLost = stringResource(R.string.msg_photo_lost)
+    val earlierLost = stringResource(R.string.msg_earlier_photo_lost)
     LaunchedEffect(Unit) { viewModel.photoLost.collect { explain(photoLost) } }
+    LaunchedEffect(Unit) {
+        viewModel.earlierPhotosLost.collect {
+            if (it > 0) {
+                viewModel.earlierPhotosLostSaid()
+                explain(earlierLost)
+            }
+        }
+    }
     val dngNotSaved = stringResource(R.string.msg_dng_not_saved)
     LaunchedEffect(Unit) { viewModel.dngNotSaved.collect { explain(dngNotSaved) } }
     val rawOtherLens = stringResource(R.string.msg_raw_other_lens)
@@ -948,7 +961,7 @@ private fun Viewfinder(viewModel: ViewfinderViewModel, entry: Entry, onOpenSetti
                 if (capture != null) {
                     RowButton(R.drawable.ic_close_outlined, stringResource(R.string.button_cancel), turn, Modifier.align(Alignment.CenterStart).padding(start = 34.dp)) { onCancel?.invoke() }
                 } else {
-                    Thumbnail(last, turn, { ui.processing + seriesQueued + burstsSaving.value }, Modifier.align(Alignment.CenterStart).padding(start = 34.dp)) { shot ->
+                    Thumbnail(last, turn, { ui.processing + seriesQueued.value + burstsSaving.value }, Modifier.align(Alignment.CenterStart).padding(start = 34.dp)) { shot ->
                         if (entry.locked) reviewSecure(context, activity, viewModel.sessionShots(), shot) else openInGallery(context, shot)
                     }
                 }
@@ -1361,7 +1374,7 @@ private fun StorageFull(activity: Activity?, locked: Boolean, modifier: Modifier
             Text(stringResource(R.string.desc_storage_full), style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
             // Over the lock screen the settings wait for the phone to be unlocked
             Button(onClick = {
-                unlockThen(activity, locked) { runCatching { context.startActivity(Intent(Settings.ACTION_INTERNAL_STORAGE_SETTINGS)) } }
+                unlockThen(activity, locked) { val _ = runCatching { context.startActivity(Intent(Settings.ACTION_INTERNAL_STORAGE_SETTINGS)) } }
             }, modifier = Modifier.align(Alignment.End)) { Text(stringResource(R.string.button_open_storage_settings)) }
         }
     }

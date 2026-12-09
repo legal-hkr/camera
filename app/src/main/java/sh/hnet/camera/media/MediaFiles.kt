@@ -18,9 +18,11 @@ import android.provider.MediaStore
 import android.system.Os
 import android.util.Log
 import android.util.Size
+import androidx.core.net.toUri
 import androidx.exifinterface.media.ExifInterface
 import java.io.EOFException
 import java.io.File
+import java.io.FileNotFoundException
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -78,8 +80,8 @@ class MediaFiles(private val context: Context) {
     val last: StateFlow<LastShot?> = _last.asStateFlow()
 
     /** Writes a finished JPEG (Ultra HDR or plain), cut to [crop] first when the camera had no size of the shot's aspect, and publishes it; null when the storage refused it. */
-    suspend fun savePhoto(bytes: ByteArray, takenAt: Long, crop: PixelSize? = null, mirror: Boolean = false, exposureNs: Long? = null, tags: Map<String, String>? = null): Uri? =
-        writePhoto(bytes, takenAt, FileNames.photo(takenAt), crop, mirror, exposureNs, mark = null, tags = tags)?.also { show(it, "image/jpeg", takenAt = takenAt) }
+    suspend fun savePhoto(bytes: ByteArray, takenAt: Long, crop: PixelSize? = null, mirror: Boolean = false, exposureNs: Long? = null): Uri? =
+        writePhoto(bytes, takenAt, FileNames.photo(takenAt), crop, mirror, exposureNs, mark = null)?.also { show(it, "image/jpeg", takenAt = takenAt) }
 
     /** A photo of the app's own development (LOGIKA §38), already framed and encoded: written with its EXIF [tags] (and the place, where known). */
     suspend fun saveProcessed(bytes: ByteArray, takenAt: Long, tags: Map<String, String>, location: Location?): Uri? =
@@ -115,14 +117,21 @@ class MediaFiles(private val context: Context) {
     }
 
     /** What became of the camera's photo when the development came ([replaceProcessed]). */
-    enum class Replaced { REPLACED, KEPT, BROKEN }
+    enum class Replaced { REPLACED, KEPT, BROKEN, CHANGED }
+
+    /** A saved photo's content as it is now (its SHA-256), to tell later whether anything else changed it; null when it can't be read. */
+    suspend fun digest(uri: Uri): String? = withContext(Dispatchers.IO) { runCatching { resolver.openInputStream(uri)?.use { digestOf(it.readBytes()) } }.getOrNull() }
 
     /**
      * D50: the camera's photo saved by [saveProxy] replaced by the app's own development, already framed and encoded – the same entry, name and address –
      * with its EXIF [tags] (and the place, where known); the thumbnail follows. [Replaced.KEPT]: it couldn't be, the camera's photo stays as it was (or
-     * stays deleted, when it was deleted meanwhile); [Replaced.BROKEN]: neither could be written back (the cut entry is removed).
+     * stays deleted, when it was deleted meanwhile); [Replaced.BROKEN]: neither could be written back – the cut entry stays with the camera's photo kept
+     * aside until ours is saved ([dropBroken]), else for [restoreInterrupted]; [Replaced.CHANGED]: the photo isn't the one saved any more ([expected],
+     * its [digest] as the app left it: edited in a gallery meanwhile) and stays as it is. [replacing] gets the new content's digest before it is written.
      */
-    suspend fun replaceProcessed(proxy: Uri, bytes: ByteArray, tags: Map<String, String>, location: Location?): Replaced = withContext(Dispatchers.IO) {
+    suspend fun replaceProcessed(
+        proxy: Uri, bytes: ByteArray, tags: Map<String, String>, location: Location?, expected: String?, replacing: (String) -> Unit = {},
+    ): Replaced = withContext(Dispatchers.IO) {
         // The new file made whole first (its EXIF written into a copy in the cache), then written over the photo, whose bytes are put back if that fails
         var temp: File? = null
         val whole = try {
@@ -139,55 +148,91 @@ class MediaFiles(private val context: Context) {
             temp?.delete()
         }
         val before = runCatching { resolver.openInputStream(proxy)?.use { it.readBytes() } }.getOrNull() ?: return@withContext Replaced.KEPT
+        // Someone's edit isn't written over (decision of 9 Dec 2026: ours is saved next to it)
+        if (expected != null && digestOf(before) != expected) return@withContext Replaced.CHANGED
         // The camera's photo kept aside while the file is rewritten: a process that dies in between leaves it to [restoreInterrupted], not a cut file
-        val journal = runCatching { journal(proxy, before) }.getOrNull() ?: return@withContext Replaced.KEPT
-        try {
-            val written = runCatching { resolver.openOutputStream(proxy, "wt")!!.use { it.write(whole) } }
-            if (written.isFailure) {
-                Log.w(TAG, "Photo not replaced: ${written.exceptionOrNull()?.javaClass?.simpleName}")
-                val restored = runCatching { resolver.openOutputStream(proxy, "wt")!!.use { it.write(before) } }.isSuccess
-                if (!restored) {
-                    // Neither could be written back: the cut entry goes (ours is then saved as a photo of its own)
-                    runCatching { resolver.delete(proxy, null, null) }
-                    return@withContext Replaced.BROKEN
-                }
-                return@withContext Replaced.KEPT
+        val journal = runCatching { journal(proxy, before, whole) }.onFailure { Log.w(TAG, "Photo not kept aside: ${it.javaClass.simpleName}") }.getOrNull()
+            ?: return@withContext Replaced.KEPT
+        replacing(digestOf(whole))
+        when (rewrite(proxy, whole, before, journal)) {
+            Rewrite.WRITTEN -> {
+                refreshThumbnail(proxy, whole)
+                Replaced.REPLACED
             }
-        } finally {
-            journal.forEach { it.delete() }
+            Rewrite.PUT_BACK -> Replaced.KEPT
+            Rewrite.CUT -> Replaced.BROKEN
         }
-        refreshThumbnail(proxy, whole)
-        Replaced.REPLACED
     }
 
-    /** The camera's photo [bytes] at [uri] kept aside in the app's files while it is replaced: the photo and a note of its address. */
-    private fun journal(uri: Uri, bytes: ByteArray): List<File> {
+    private enum class Rewrite { WRITTEN, PUT_BACK, CUT }
+
+    /**
+     * A photo's file rewritten with [next], its [before] kept aside in [journal]: on a failed write (the storage full) [before] is put back. The journal
+     * goes once the file is whole either way; a file neither could be written into keeps it (the photo's only copy).
+     */
+    private fun rewrite(uri: Uri, next: ByteArray, before: ByteArray, journal: List<File>): Rewrite {
+        val written = runCatching { resolver.openOutputStream(uri, "wt")!!.use { it.write(next) } }
+        val result = when {
+            written.isSuccess -> Rewrite.WRITTEN
+            runCatching { resolver.openOutputStream(uri, "wt")!!.use { it.write(before) } }.isSuccess -> Rewrite.PUT_BACK
+            else -> Rewrite.CUT
+        }
+        if (result != Rewrite.WRITTEN) Log.w(TAG, "Photo not rewritten: ${written.exceptionOrNull()?.javaClass?.simpleName}")
+        if (result != Rewrite.CUT) journal.forEach { it.delete() }
+        return result
+    }
+
+    /** A photo [replaceProcessed] left cut ([Replaced.BROKEN]) removed, with what was kept aside for it, once ours is saved as a photo of its own. */
+    suspend fun dropBroken(uri: Uri) = withContext(Dispatchers.IO) {
+        val _ = runCatching { resolver.delete(uri, null, null) }
+        val name = uri.lastPathSegment ?: uri.hashCode().toString()
+        val dir = File(context.noBackupFilesDir, REPLACING_DIR)
+        listOf(JOURNAL_ADDRESS, JOURNAL_NEXT, JOURNAL_PHOTO).forEach { File(dir, "$name$it").delete() }
+    }
+
+    /**
+     * A photo's file at [uri] kept aside in the app's files while it is rewritten: its [bytes], the [next] content's digest and, last, its address – each
+     * forced to the storage, so that [restoreInterrupted] finds either a whole note or none.
+     */
+    private fun journal(uri: Uri, bytes: ByteArray, next: ByteArray): List<File> {
         val dir = File(context.noBackupFilesDir, REPLACING_DIR).apply { mkdirs() }
         val name = uri.lastPathSegment ?: uri.hashCode().toString()
-        val photo = File(dir, "$name.jpg").apply { writeBytes(bytes) }
-        val address = File(dir, "$name.uri").apply { writeText(uri.toString()) }
-        return listOf(address, photo)
+        val photo = File(dir, "$name$JOURNAL_PHOTO").also { durable(it, bytes) }
+        val digest = File(dir, "$name$JOURNAL_NEXT").also { durable(it, digestOf(next).toByteArray()) }
+        val address = File(dir, "$name$JOURNAL_ADDRESS").also { durable(it, uri.toString().toByteArray()) }
+        syncFolder(dir)
+        return listOf(address, digest, photo)
     }
 
-    /** A replacement cut short by the process' end ([replaceProcessed]): the camera's photo written back when the app starts. */
+    /**
+     * A rewrite cut short by the process' end ([replaceProcessed], [addMotion]): when the app starts, the photo's file is put back as it was, unless the
+     * new content was written whole by then. A note that can't be dealt with now (the storage not ready) stays for the next start.
+     */
     suspend fun restoreInterrupted() = withContext(Dispatchers.IO) {
         val dir = File(context.noBackupFilesDir, REPLACING_DIR)
-        for (address in dir.listFiles { f -> f.name.endsWith(".uri") }.orEmpty()) {
-            val photo = File(dir, address.name.removeSuffix(".uri") + ".jpg")
-            runCatching {
-                val uri = Uri.parse(address.readText())
-                if (photo.exists()) resolver.openOutputStream(uri, "wt")?.use { it.write(photo.readBytes()) }
-            }.onFailure { Log.w(TAG, "Photo not restored: ${it.javaClass.simpleName}") }
-            address.delete()
-            photo.delete()
+        // Only what an earlier process left (this one's rewrites may start meanwhile)
+        val found = dir.listFiles().orEmpty().toList()
+        val addresses = found.filter { it.name.endsWith(JOURNAL_ADDRESS) }
+        for (address in addresses) {
+            val base = address.name.removeSuffix(JOURNAL_ADDRESS)
+            val photo = File(dir, "$base$JOURNAL_PHOTO")
+            val next = File(dir, "$base$JOURNAL_NEXT")
+            val dealt = runCatching {
+                val uri = address.readText().toUri()
+                val current = try {
+                    resolver.openInputStream(uri)?.use { it.readBytes() }
+                } catch (_: FileNotFoundException) {
+                    // Deleted meanwhile: nothing to put back
+                    return@runCatching
+                }
+                val whole = current != null && next.exists() && digestOf(current) == next.readText()
+                if (!whole) resolver.openOutputStream(uri, "wt")!!.use { it.write(photo.readBytes()) }
+            }.onFailure { Log.w(TAG, "Photo not restored: ${it.javaClass.simpleName}") }.isSuccess
+            if (dealt) listOf(address, photo, next).forEach { it.delete() }
         }
-        // A photo kept aside without its address (the process ended between the two): nothing to restore it to
-        dir.listFiles().orEmpty().forEach { it.delete() }
-    }
-
-    /** EXIF [tags] written into a saved photo (the tests' note when the development failed and the camera's photo stays). */
-    suspend fun addTags(uri: Uri, tags: Map<String, String>) = withContext(Dispatchers.IO) {
-        runCatching { resolver.openFileDescriptor(uri, "rw")?.use { StillCrop.setTags(it, tags, null) } }.onFailure { Log.w(TAG, "EXIF not written: ${it.javaClass.simpleName}") }
+        // What a note's writing left without its address (the process ended before it): nothing was rewritten yet
+        val kept = addresses.filter { it.exists() }.map { it.name.removeSuffix(JOURNAL_ADDRESS) }.toSet()
+        found.filter { f -> f.exists() && kept.none { f.name == it + JOURNAL_PHOTO || f.name == it + JOURNAL_NEXT || f.name == it + JOURNAL_ADDRESS } }.forEach { it.delete() }
     }
 
     /**
@@ -202,7 +247,7 @@ class MediaFiles(private val context: Context) {
     }
 
     /** The burst whose cover the thumbnail shows has [frames] saved. */
-    fun burstSaved(cover: Uri, frames: Int) = _last.update { if (it?.uri == cover) it.copy(burst = frames) else it }
+    fun burstSaved(cover: Uri, frames: Int) = _last.update { if (it != null && sameEntry(it.uri, cover)) it.copy(burst = frames) else it }
 
     /** [exposureNs]: a time the camera's EXIF couldn't hold, written over its own. */
     private suspend fun writePhoto(
@@ -235,12 +280,12 @@ class MediaFiles(private val context: Context) {
             resolver.update(uri, ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }, null, null)
             uri
         } catch (e: CancellationException) {
-            runCatching { resolver.delete(uri, null, null) }
+            val _ = runCatching { resolver.delete(uri, null, null) }
             throw e
         } catch (e: Throwable) {
             // An error too (memory for the cut's decoding): no pending entry left behind
             Log.w(TAG, "Photo not saved: ${e.javaClass.simpleName}")
-            runCatching { resolver.delete(uri, null, null) }
+            val _ = runCatching { resolver.delete(uri, null, null) }
             null
         }
     }
@@ -268,12 +313,12 @@ class MediaFiles(private val context: Context) {
                 resolver.update(uri, ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }, null, null)
                 uri
             } catch (e: CancellationException) {
-                runCatching { resolver.delete(uri, null, null) }
+                val _ = runCatching { resolver.delete(uri, null, null) }
                 throw e
             } catch (e: Throwable) {
                 // Out of memory too: the DNG goes, the app and the photos still being saved stay
                 Log.w(TAG, "DNG not saved: ${e.javaClass.simpleName}")
-                runCatching { resolver.delete(uri, null, null) }
+                val _ = runCatching { resolver.delete(uri, null, null) }
                 null
             }
         }
@@ -293,12 +338,12 @@ class MediaFiles(private val context: Context) {
             resolver.openOutputStream(uri)!!.use { DngWriter.write(it, shot, takenAt) }
             resolver.update(uri, ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }, null, null)
         } catch (e: CancellationException) {
-            runCatching { resolver.delete(uri, null, null) }
+            val _ = runCatching { resolver.delete(uri, null, null) }
             throw e
         } catch (e: Throwable) {
             // Out of memory too: the shot goes, the app stays
             Log.w(TAG, "50 MP DNG not saved: ${e.javaClass.simpleName}")
-            runCatching { resolver.delete(uri, null, null) }
+            val _ = runCatching { resolver.delete(uri, null, null) }
             return@withContext null
         }
         uri
@@ -338,7 +383,9 @@ class MediaFiles(private val context: Context) {
         runCatching {
             val photo = resolver.openInputStream(uri)!!.use { it.readBytes() }
             val whole = MotionPhotoWriter.write(photo, clip.bytes, clip.presentationUs) ?: return@runCatching
-            resolver.openOutputStream(uri, "wt")!!.use { it.write(whole) }
+            // Kept aside while rewritten, as a replacement (a process ending mid-write, or a write failing, would leave a cut photo)
+            val journal = journal(uri, photo, whole)
+            check(rewrite(uri, whole, photo, journal) == Rewrite.WRITTEN) { "not written" }
         }.onFailure { Log.w(TAG, "Motion video not added: ${it.javaClass.simpleName}") }
     }
 
@@ -359,7 +406,7 @@ class MediaFiles(private val context: Context) {
         val uri = runCatching { resolver.insert(MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY), values) }.getOrNull() ?: return@withContext null
         val file = runCatching { resolver.openFileDescriptor(uri, "rw") }.getOrNull()
         if (file == null) {
-            runCatching { resolver.delete(uri, null, null) }
+            val _ = runCatching { resolver.delete(uri, null, null) }
             return@withContext null
         }
         VideoTarget(file) { saved ->
@@ -407,7 +454,7 @@ class MediaFiles(private val context: Context) {
      */
     private suspend fun refreshThumbnail(uri: Uri, bytes: ByteArray) {
         val thumbnail = runCatching { thumbnailOf(bytes) }.getOrNull() ?: return
-        showing.withLock { _last.update { if (it?.uri == uri) it.copy(thumbnail = thumbnail) else it } }
+        showing.withLock { _last.update { if (it != null && sameEntry(it.uri, uri)) it.copy(thumbnail = thumbnail) else it } }
     }
 
     /** A JPEG's thumbnail about [THUMBNAIL_PX] (decoded at a power-of-two subsample), turned as its EXIF says. */
@@ -456,7 +503,7 @@ class MediaFiles(private val context: Context) {
             }
             resolver.query(collection, arrayOf(MediaStore.MediaColumns._ID), args, null)?.use { c -> buildList { while (c.moveToNext()) add(c.getLong(0)) } }.orEmpty()
         }.getOrDefault(emptyList())
-        ids(pending = true).forEach { runCatching { resolver.delete(ContentUris.withAppendedId(collection, it), null, null) } }
+        ids(pending = true).forEach { val _ = runCatching { resolver.delete(ContentUris.withAppendedId(collection, it), null, null) } }
         ids(pending = false).isNotEmpty()
     }
 
@@ -477,9 +524,9 @@ class MediaFiles(private val context: Context) {
             if (exists) {
                 // A burst's count again too: frames may have been deleted in a gallery
                 val current = _last.value
-                if (current?.uri != uri || current.thumbnail == null || current.burst > 0) {
+                if (current == null || !sameEntry(current.uri, uri) || current.thumbnail == null || current.burst > 0) {
                     val burst = burstOf(uri)
-                    _last.value = LastShot(burst?.first ?: uri, mime, current?.takeIf { it.uri == uri }?.thumbnail ?: thumbnail(uri), burst?.second ?: 0)
+                    _last.value = LastShot(burst?.first ?: uri, mime, current?.takeIf { sameEntry(it.uri, uri) }?.thumbnail ?: thumbnail(uri), burst?.second ?: 0)
                 }
                 return@withContext
             }
@@ -520,7 +567,7 @@ class MediaFiles(private val context: Context) {
         val mime = found.second
         val burst = if (mime.startsWith("image/")) burstOf(found.first) else null
         val uri = burst?.first ?: found.first
-        if (_last.value?.uri == uri && _last.value?.thumbnail != null && _last.value?.burst == (burst?.second ?: 0)) return@withContext
+        if (sameEntry(_last.value?.uri, uri) && _last.value?.thumbnail != null && _last.value?.burst == (burst?.second ?: 0)) return@withContext
         _last.value = LastShot(uri, mime, thumbnail(uri), burst?.second ?: 0)
     }
 
@@ -581,6 +628,40 @@ class MediaFiles(private val context: Context) {
 
         /** The camera's photos kept aside while being replaced by ours (in the app's files, not backed up). */
         const val REPLACING_DIR = "replacing"
+        const val JOURNAL_PHOTO = ".jpg"
+
+        /**
+         * Whether two addresses are the same media entry: one written through the primary volume's collection and the same one found through the
+         * external volume's differ as text, never in their id.
+         */
+        fun sameEntry(a: Uri?, b: Uri?): Boolean {
+            if (a == null || b == null) return false
+            if (a == b) return true
+            val ia = runCatching { ContentUris.parseId(a) }.getOrDefault(-1L)
+            return ia >= 0 && ia == runCatching { ContentUris.parseId(b) }.getOrDefault(-2L) && a.authority == b.authority
+        }
+        const val JOURNAL_NEXT = ".next"
+        const val JOURNAL_ADDRESS = ".uri"
+
+        fun digestOf(bytes: ByteArray): String = java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(bytes))
+
+        /** A file written and forced to the storage. */
+        fun durable(file: File, bytes: ByteArray) = java.io.FileOutputStream(file).use { out ->
+            out.write(bytes)
+            out.fd.sync()
+        }
+
+        /** A folder's entries made durable, where the system allows it. */
+        fun syncFolder(folder: File) {
+            val _ = runCatching {
+                val fd = android.system.Os.open(folder.path, android.system.OsConstants.O_RDONLY, 0)
+                try {
+                    android.system.Os.fsync(fd)
+                } finally {
+                    android.system.Os.close(fd)
+                }
+            }
+        }
         const val DNG_MIME = "image/x-adobe-dng"
         /** The thumbnail is 52 dp; this covers it at up to 3.7× density. */
         const val THUMBNAIL_PX = 192

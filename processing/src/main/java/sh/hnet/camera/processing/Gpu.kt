@@ -40,7 +40,7 @@ internal class Gpu(share: Gpu? = null, private val cache: File? = null) : AutoCl
     fun open(): Set<Texture> = synchronized(live) { live.toSet() }
 
     /** Programs compiled (or loaded) ahead of their first use; one the driver refuses is left for its step to fail on (and fall back). */
-    fun prepare(sources: List<String>) = sources.forEach { runCatching { program(it) } }
+    fun prepare(sources: List<String>) = sources.forEach { val _ = runCatching { program(it) } }
 
     /** A program compiled (or loaded) now, so a driver's refusal comes before a step that can't be undone. */
     fun compile(source: String) {
@@ -192,31 +192,50 @@ internal class Gpu(share: Gpu? = null, private val cache: File? = null) : AutoCl
 
     /** A small float texture's values (up to four channels, [channels] of them kept) read back through a storage buffer, row by row. */
     fun read(texture: Texture, channels: Int): FloatArray {
-        val count = texture.width * texture.height
+        val w = texture.width
+        val h = texture.height
+        val out = FloatArray(w * h * channels)
+        // In bands of rows a storage block may hold (16 bytes a texel; the guaranteed least is 128 MB, about 8 Mpx a band)
+        val bandRows = (maxStorageBlock / (w.toLong() * 16)).toInt().coerceIn(1, h)
         val buffer = IntArray(1)
         GLES20.glGenBuffers(1, buffer, 0)
         try {
             GLES20.glBindBuffer(GLES31.GL_SHADER_STORAGE_BUFFER, buffer[0])
-            GLES20.glBufferData(GLES31.GL_SHADER_STORAGE_BUFFER, count * 16, null, GLES30.GL_STREAM_READ)
-            GLES30.glBindBufferBase(GLES31.GL_SHADER_STORAGE_BUFFER, 0, buffer[0])
-            run(Shaders.READ_BACK, texture.width, texture.height, samplers = listOf(texture))
-            // The shader's writes visible to the mapping (a shader-storage barrier only covers later shaders)
-            GLES31.glMemoryBarrier(GLES31.GL_BUFFER_UPDATE_BARRIER_BIT)
-            GLES20.glBindBuffer(GLES31.GL_SHADER_STORAGE_BUFFER, buffer[0])
-            val mapped = GLES30.glMapBufferRange(GLES31.GL_SHADER_STORAGE_BUFFER, 0, count * 16, GLES30.GL_MAP_READ_BIT) as ByteBuffer
-            val floats = mapped.order(ByteOrder.nativeOrder()).asFloatBuffer()
-            val out = FloatArray(count * channels)
-            if (channels == 4) {
-                floats.get(out)
-            } else {
-                // Straight from the mapping: no full four-channel copy on the Java heap
-                for (i in 0 until count) for (c in 0 until channels) out[i * channels + c] = floats.get(i * 4 + c)
+            GLES20.glBufferData(GLES31.GL_SHADER_STORAGE_BUFFER, w * bandRows * 16, null, GLES30.GL_STREAM_READ)
+            var first = 0
+            while (first < h) {
+                val rows = minOf(bandRows, h - first)
+                GLES30.glBindBufferBase(GLES31.GL_SHADER_STORAGE_BUFFER, 0, buffer[0])
+                run(Shaders.READ_BACK, w, rows, samplers = listOf(texture)) {
+                    int("firstRow", first)
+                    int("rows", rows)
+                }
+                // The shader's writes visible to the mapping (a shader-storage barrier only covers later shaders)
+                GLES31.glMemoryBarrier(GLES31.GL_BUFFER_UPDATE_BARRIER_BIT)
+                GLES20.glBindBuffer(GLES31.GL_SHADER_STORAGE_BUFFER, buffer[0])
+                val mapped = checkNotNull(GLES30.glMapBufferRange(GLES31.GL_SHADER_STORAGE_BUFFER, 0, w * rows * 16, GLES30.GL_MAP_READ_BIT) as ByteBuffer?) { "read-back not mapped" }
+                val floats = mapped.order(ByteOrder.nativeOrder()).asFloatBuffer()
+                val base = first * w * channels
+                if (channels == 4) {
+                    floats.get(out, base, w * rows * 4)
+                } else {
+                    // Straight from the mapping: no full four-channel copy on the Java heap
+                    for (i in 0 until w * rows) for (c in 0 until channels) out[base + i * channels + c] = floats.get(i * 4 + c)
+                }
+                GLES30.glUnmapBuffer(GLES31.GL_SHADER_STORAGE_BUFFER)
+                first += rows
             }
-            GLES30.glUnmapBuffer(GLES31.GL_SHADER_STORAGE_BUFFER)
             return out
         } finally {
             GLES20.glDeleteBuffers(1, buffer, 0)
         }
+    }
+
+    /** The largest storage block a shader may write (the read-back's band). */
+    private val maxStorageBlock: Long by lazy {
+        val v = IntArray(1)
+        GLES20.glGetIntegerv(GLES31.GL_MAX_SHADER_STORAGE_BLOCK_SIZE, v, 0)
+        (v[0].toLong() and 0xffffffffL).coerceAtLeast(16L * 1024 * 1024)
     }
 
     /** An RGBA8 texture's bytes (row by row, top row first as the picture's) through a framebuffer. */
@@ -292,8 +311,20 @@ internal class Gpu(share: Gpu? = null, private val cache: File? = null) : AutoCl
      * a new process loads it instead of compiling again (the first photo after a start paid for every program's compilation).
      */
     private fun program(source: String): Int = programs.getOrPut(source) {
+        sweepCache()
         val file = cache?.let { File(it, key(source) + ".bin") }
-        file?.let { loaded(it) } ?: compiled(source).also { program -> file?.let { store(program, it) } }
+        file?.let { loaded(it)?.also { _ -> file.setLastModified(System.currentTimeMillis()) } } ?: compiled(source).also { program -> file?.let { store(program, it) } }
+    }
+
+    private var swept = false
+
+    /** Once per context: binaries no process has loaded for [CACHE_DAYS] days go (those of programs an update changed, of an older driver). */
+    private fun sweepCache() {
+        if (swept) return
+        swept = true
+        val dir = cache ?: return
+        val before = System.currentTimeMillis() - CACHE_DAYS * 86_400_000L
+        dir.listFiles { f -> f.name.endsWith(".bin") && f.lastModified() < before }?.forEach { it.delete() }
     }
 
     private fun key(source: String): String {
@@ -325,7 +356,7 @@ internal class Gpu(share: Gpu? = null, private val cache: File? = null) : AutoCl
 
     private fun store(program: Int, file: File) {
         setAsidePendingError()
-        runCatching {
+        val _ = runCatching {
             val length = IntArray(1)
             GLES20.glGetProgramiv(program, GLES30.GL_PROGRAM_BINARY_LENGTH, length, 0)
             if (length[0] <= 0) return
@@ -363,11 +394,18 @@ internal class Gpu(share: Gpu? = null, private val cache: File? = null) : AutoCl
         GLES20.glLinkProgram(program)
         GLES20.glDeleteShader(shader)
         GLES20.glGetProgramiv(program, GLES20.GL_LINK_STATUS, ok, 0)
-        check(ok[0] != 0) { "program: " + GLES20.glGetProgramInfoLog(program) }
+        if (ok[0] == 0) {
+            val log = GLES20.glGetProgramInfoLog(program)
+            GLES20.glDeleteProgram(program)
+            error("program: $log")
+        }
         return program
     }
 
     private companion object {
+        /** Days a stored program's binary is kept without being loaded. */
+        const val CACHE_DAYS = 30
+
         /** Texture and image units the programs bind (at most five samplers – RCD's last step, D39's mapping – and three images, the chroma steps). */
         const val SAMPLER_UNITS = 5
         const val IMAGE_UNITS = 3
@@ -437,11 +475,21 @@ internal class Uniforms(private val program: Int) {
         else -> error("vec of ${values.size}")
     }
 
-    fun floats(name: String, values: FloatArray) = GLES20.glUniform1fv(at(name), values.size, values, 0)
+    fun floats(name: String, values: FloatArray) {
+        require(values.isNotEmpty()) { "$name: no values" }
+        GLES20.glUniform1fv(at(name), values.size, values, 0)
+    }
 
     /** An array of vec4 given as 4 × n floats. */
-    fun vec4s(name: String, values: FloatArray) = GLES20.glUniform4fv(at(name), values.size / 4, values, 0)
+    fun vec4s(name: String, values: FloatArray) {
+        // A short array would leave the last vector's values to whatever follows (or nothing set at all)
+        require(values.isNotEmpty() && values.size % 4 == 0) { "$name: ${values.size} values, not vec4s" }
+        GLES20.glUniform4fv(at(name), values.size / 4, values, 0)
+    }
 
     /** A 3 × 3 matrix given row by row. */
-    fun mat3(name: String, rows: FloatArray) = GLES20.glUniformMatrix3fv(at(name), 1, true, rows, 0)
+    fun mat3(name: String, rows: FloatArray) {
+        require(rows.size == 9) { "$name: ${rows.size} values, not a 3 × 3 matrix" }
+        GLES20.glUniformMatrix3fv(at(name), 1, true, rows, 0)
+    }
 }

@@ -235,6 +235,7 @@
     <string name="value_playback_time">%1$s / %2$s</string>
     <string name="msg_capture_not_saved">Nie udało się przekazać ujęcia aplikacji.</string>
     <string name="msg_photo_lost">Aparat nie przekazał zdjęcia, więc nie zostało zapisane. Zrób je ponownie.</string>
+    <string name="msg_earlier_photo_lost">Nie udało się wywołać ani zapisać zdjęcia zrobionego przed zamknięciem aplikacji.</string>
     <string name="msg_raw_unavailable">Przy obecnych ustawieniach aparat nie może zapisać pliku DNG.</string>
     <string name="msg_raw_other_lens">Zdjęcie zostało zrobione innym obiektywem, więc nie zapisano pliku DNG.</string>
     <string name="msg_dng_not_saved">Nie udało się zapisać pliku DNG.</string>

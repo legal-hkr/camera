@@ -36,7 +36,10 @@ fun FrameMeta.Companion.from(characteristics: CameraCharacteristics, result: Cap
         ?: return null
     // The static white level, as DngCreator writes it (the dynamic one the Pixel also reports isn't in the DNG)
     val white = (characteristics.get(CameraCharacteristics.SENSOR_INFO_WHITE_LEVEL) ?: return null).toFloat()
-    val neutral = result.get(CaptureResult.SENSOR_NEUTRAL_COLOR_POINT)?.map(Rational::toDouble)?.toDoubleArray() ?: return null
+    // Values a development can't use are no description (a zero channel of the neutral divides by zero, a white level under the black is no range)
+    if (!white.isFinite() || black.any { !it.isFinite() || it >= white }) return null
+    val neutral = result.get(CaptureResult.SENSOR_NEUTRAL_COLOR_POINT)?.map(Rational::toDouble)?.toDoubleArray()?.takeIf { n -> n.size == 3 && n.all { it.isFinite() && it > 0.0 } }
+        ?: return null
     val colorMatrix = listOf(matrix(characteristics.get(CameraCharacteristics.SENSOR_COLOR_TRANSFORM1)), matrix(characteristics.get(CameraCharacteristics.SENSOR_COLOR_TRANSFORM2)))
     if (colorMatrix[0] == null) return null
     val calibration = listOf(matrix(characteristics.get(CameraCharacteristics.SENSOR_CALIBRATION_TRANSFORM1)), matrix(characteristics.get(CameraCharacteristics.SENSOR_CALIBRATION_TRANSFORM2)))
@@ -54,7 +57,10 @@ fun FrameMeta.Companion.from(characteristics: CameraCharacteristics, result: Cap
     // and the denoising would take a noiseless sensor: such a frame isn't described (the camera's own photo then)
     val profile = result.get(CaptureResult.SENSOR_NOISE_PROFILE)?.takeIf { it.isNotEmpty() } ?: return null
     val noiseS = profile.sumOf { it.first } / profile.size
-    val noiseO = profile.sumOf { it.second } / profile.size
+    // Some cameras report a slightly negative O at a low ISO: as none of that noise
+    val noiseO = (profile.sumOf { it.second } / profile.size).let { if (it.isFinite()) it.coerceAtLeast(0.0) else it }
+    // A profile of zeros (or values that aren't numbers) says nothing: as none
+    if (!noiseS.isFinite() || !noiseO.isFinite() || noiseS <= 0.0) return null
     return FrameMeta(
         cfa = cfa,
         black = black,

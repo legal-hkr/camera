@@ -43,14 +43,25 @@ internal class SeriesStore(context: Context) {
 
     /**
      * The series left whole by an earlier process, oldest first; the half-written ones deleted (the camera's photo saved for them stays the photo), as
-     * every folder whose job can't be read.
+     * every folder whose job can't be read. [harmless]: whether the process an attempt was made in (its pid, the attempt's time) is known to have ended
+     * for a reason that isn't the series' (stopped by hand, updated): that attempt doesn't count then; an end not known (a restart) or any other counts.
      */
-    fun pending(): List<Stored> {
+    fun pending(harmless: (pid: Int, since: Long) -> Boolean): List<Stored> {
         root.mkdirs()
         val folders = root.listFiles().orEmpty()
         folders.filter { it.name.endsWith(PART) }.forEach { it.deleteRecursively() }
         return folders.filter { !it.name.endsWith(PART) && it.isDirectory }.sortedBy { it.name.toLongOrNull() ?: Long.MAX_VALUE }.mapNotNull { dir ->
-            runCatching { Stored(dir, json.decodeFromString(Job.serializer(), File(dir, JOB).readText())) }
+            runCatching {
+                Stored(dir, json.decodeFromString(Job.serializer(), File(dir, JOB).readText())).takeUnless { stored ->
+                    // Saved already: only its folder is left
+                    stored.job.saved.also { saved -> if (saved) stored.delete() }
+                }?.also { stored ->
+                    // Only a stored series in development has an attempt counted and is still here: the one the process ended in
+                    val pid = stored.job.attemptPid
+                    val at = stored.job.attemptAt
+                    if (stored.job.attempts > 0 && pid != null && at != null && harmless(pid, at)) stored.uncount()
+                }
+            }
                 .onFailure {
                     Log.w(TAG, "Series not readable, deleted: ${it.javaClass.simpleName}")
                     dir.deleteRecursively()
@@ -152,18 +163,42 @@ internal class SeriesStore(context: Context) {
             runCatching { update(job.copy(place = Place.of(location))) }.onFailure { Log.w(TAG, "Place not kept: ${it.javaClass.simpleName}") }
         }
 
-        /** The camera's photo saved for it (after the series was stored: a series isn't lost when the process ends while that photo is saved). */
+        /**
+         * The camera's photo saved for it (after the series was stored: a series isn't lost when the process ends while that photo is saved), with its
+         * content's digest as the app left it (the development doesn't write over a photo edited since).
+         */
         @Synchronized
-        fun keepProxy(uri: String) {
+        fun keepProxy(uri: String, digest: String?) {
             if (deleted) return
-            runCatching { update(job.copy(proxy = uri)) }.onFailure { Log.w(TAG, "Photo's address not kept: ${it.javaClass.simpleName}") }
+            runCatching { update(job.copy(proxy = uri, proxyDigest = digest)) }.onFailure { Log.w(TAG, "Photo's address not kept: ${it.javaClass.simpleName}") }
+        }
+
+        /** Ours is about to be written over the camera's photo: its content's digest, which tells after a process' end that it was (no second copy). */
+        @Synchronized
+        fun keepReplacing(digest: String) {
+            if (deleted) return
+            runCatching { update(job.copy(replacedDigest = digest)) }.onFailure { Log.w(TAG, "Replacement not kept: ${it.javaClass.simpleName}") }
+        }
+
+        /** Its photo is in the gallery: a process that ends before the folder goes doesn't develop it again. */
+        @Synchronized
+        fun markSaved() {
+            if (deleted) return
+            runCatching { update(job.copy(saved = true)) }.onFailure { Log.w(TAG, "Saved state not kept: ${it.javaClass.simpleName}") }
+        }
+
+        /** The attempt an ended process was in not counted (it didn't end by the series' fault). */
+        @Synchronized
+        internal fun uncount() {
+            if (deleted) return
+            val _ = runCatching { update(job.copy(attempts = job.attempts - 1, attemptPid = null, attemptAt = null)) }
         }
 
         /** One more attempt at its development counted before it starts (a series that ends the process each time is given up). */
         @Synchronized
         fun attempt(): Boolean {
             if (deleted) return false
-            return runCatching { update(job.copy(attempts = job.attempts + 1)) }.isSuccess
+            return runCatching { update(job.copy(attempts = job.attempts + 1, attemptPid = android.os.Process.myPid(), attemptAt = System.currentTimeMillis())) }.isSuccess
         }
 
         /** Developed and saved (or given up): its files go. */
@@ -208,8 +243,19 @@ internal class SeriesStore(context: Context) {
         val clipPresentationUs: Long? = null,
         /** Developments started (each counted before it starts): one the process ended in is tried again only a few times. */
         val attempts: Int = 0,
-        /** The camera's photo was being saved when the series was stored: without [proxy], it may still be there under the photo's name. */
+        /** The camera's photo was being saved when the series was stored: without [proxy], it may still be there under [proxyName]. */
         val proxyPending: Boolean = false,
+        /** The camera's photo's content as the app left it ([MediaFiles.digest]). */
+        val proxyDigest: String? = null,
+        /** The process and time of the last attempt counted ([attempts]): how it ended decides whether it counts. */
+        val attemptPid: Int? = null,
+        val attemptAt: Long? = null,
+        /** The content ours had when it was being written over the camera's photo: the photo with it is ours, saved already. */
+        val replacedDigest: String? = null,
+        /** Its photo is in the gallery already (only its folder was left to delete). */
+        val saved: Boolean = false,
+        /** The name the camera's photo was to have (the time zone when it was taken: it may be another when the series is developed). */
+        val proxyName: String? = null,
     )
 
     /** A place as EXIF takes it ([Location] isn't serializable). */
@@ -261,7 +307,7 @@ internal class SeriesStore(context: Context) {
 
         /** A folder's entries made durable (a rename in it), where the system allows it. */
         fun syncFolder(folder: File) {
-            runCatching {
+            val _ = runCatching {
                 val fd = android.system.Os.open(folder.path, android.system.OsConstants.O_RDONLY, 0)
                 try {
                     android.system.Os.fsync(fd)

@@ -1,5 +1,7 @@
 package sh.hnet.camera.media
 
+import android.app.ActivityManager
+import android.app.ApplicationExitInfo
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
@@ -89,7 +91,21 @@ class PhotoProcessor(private val context: Context, private val media: MediaFiles
     /** What the viewfinder says or follows: a photo lost, one saved (the storage's room changed). */
     val events: SharedFlow<Event> = _events.asSharedFlow()
 
-    enum class Event { LOST, SAVED }
+    enum class Event {
+        /** A photo just taken couldn't be saved at all. */
+        LOST,
+        SAVED,
+    }
+
+    private val _earlierLost = MutableStateFlow(0)
+
+    /**
+     * Photos of an earlier start (their series stored) that couldn't be saved at all, until said ([earlierLostSaid]): kept as a state, as they are
+     * usually decided before any viewfinder listens.
+     */
+    val earlierLost: StateFlow<Int> = _earlierLost.asStateFlow()
+
+    fun earlierLostSaid() = _earlierLost.update { 0 }
 
     /** The series the GPU holds (being developed, waiting next): a series beyond takes the storage. */
     private val gpuSeries = Semaphore(GPU_SERIES)
@@ -117,7 +133,7 @@ class PhotoProcessor(private val context: Context, private val media: MediaFiles
      */
     private val restored = ArrayList<Pair<CompletableDeferred<Work?>, SeriesStore.Stored>>()
     private val scanned = scope.async(Dispatchers.IO) {
-        val found = runCatching { store.pending() }.getOrDefault(emptyList())
+        val found = runCatching { store.pending(::endedHarmlessly) }.getOrDefault(emptyList())
         for (stored in found) {
             onStorage.incrementAndGet()
             counted()
@@ -149,6 +165,20 @@ class PhotoProcessor(private val context: Context, private val media: MediaFiles
         return null
     }
 
+    /**
+     * Whether process [pid] of this app, running since [since], ended for a reason that isn't a photo's development's fault: stopped or killed by hand,
+     * the app updated or its permissions changed. A crash, a freeze, the system ending it for memory or resources, a signal, an unknown end or none
+     * known (the phone restarted) aren't.
+     */
+    private fun endedHarmlessly(pid: Int, since: Long): Boolean = runCatching {
+        val end = context.getSystemService(ActivityManager::class.java).getHistoricalProcessExitReasons(null, pid, 1).firstOrNull { it.timestamp >= since }
+            ?: return false
+        end.reason in setOf(
+            ApplicationExitInfo.REASON_USER_REQUESTED, ApplicationExitInfo.REASON_USER_STOPPED, ApplicationExitInfo.REASON_PACKAGE_UPDATED,
+            ApplicationExitInfo.REASON_PERMISSION_CHANGE, ApplicationExitInfo.REASON_PACKAGE_STATE_CHANGE,
+        )
+    }.getOrDefault(false)
+
     /** The phone too warm or its battery too low for the GPU's work now (its reason), else null. */
     private fun constrained(): String? {
         val heat = power.currentThermalStatus
@@ -174,6 +204,8 @@ class PhotoProcessor(private val context: Context, private val media: MediaFiles
             this@Shot.height = height
             // What an earlier process left counts first (it is ahead in the queue)
             scanned.await()
+            // Frames this GPU can't develop at all (a sensor far larger than 12 Mpx): the camera's own photo, nothing stored for later
+            if (developer()?.accepts(width, height) != true) return@withContext false
             reserve()
             // The GPU when it has room and nothing waits on the storage before it, and the phone allows the work now; else the storage, where it has room
             if (onStorage.get() == 0 && constrained() == null && gpuSeries.tryAcquire()) {
@@ -253,32 +285,42 @@ class PhotoProcessor(private val context: Context, private val media: MediaFiles
                             width = width, height = height, ultraHdr = taken.ultraHdr, zoom = taken.zoom, aspect = taken.aspect, cropShare = taken.cropShare?.toList(),
                             exposureNs = taken.exposureNs, iso = taken.iso, aperture = taken.aperture, focalLength = taken.focalLength, focalLength35 = taken.focalLength35,
                             orientation = orientation, takenAt = takenAt, mirror = mirror, place = place?.let { SeriesStore.Place.of(it) }, proxyPending = guide != null,
+                            proxyName = FileNames.photo(takenAt),
                         )
                         stored = withContext(Dispatchers.IO) { disk.finish(job, guide) }
                     }
+                    val kept = stored
                     // The camera's photo in the gallery at once; whatever goes wrong with it (memory for the cut), the development goes on
                     val proxy = guide?.let { bytes ->
                         runCatching { media.saveProxy(bytes, takenAt, orientation, taken.aspect, mirror, place) }
                             .onFailure { Log.w(TAG, "Camera's photo not saved first: ${it.javaClass.simpleName}") }
                             .getOrNull()
-                    }
-                    // A place found late goes into the camera's photo at once (unless ours is saved by then: the worker puts it there)
+                    }?.let { Proxy(it, media.digest(it)) }
+                    if (proxy != null && kept != null) edits.withLock { withContext(Dispatchers.IO) { kept.keepProxy(proxy.uri.toString(), proxy.digest) } }
+                    // A place found late goes into the camera's photo at once (unless ours is saved by then: the worker puts it there); the photo's content
+                    // as the app leaves it follows
                     if (latePlace != null && proxy != null) launch {
-                        latePlace.await()?.let { fix -> edits.withLock { if (!finished.get()) media.addLocation(proxy, fix) } }
+                        latePlace.await()?.let { fix ->
+                            edits.withLock {
+                                if (finished.get()) return@withLock
+                                media.addLocation(proxy.uri, fix)
+                                proxy.digest = media.digest(proxy.uri)
+                                kept?.let { withContext(Dispatchers.IO) { it.keepProxy(proxy.uri.toString(), proxy.digest) } }
+                            }
+                        }
                     }
                     if (disk != null) {
-                        val kept = stored
                         if (kept == null) {
-                            // Not stored: the camera's photo stays the photo
+                            // Not stored: the camera's photo stays the photo, with its motion video
                             Log.w(TAG, "Series not stored: the camera's photo stays")
                             if (proxy == null) _events.tryEmit(Event.LOST)
+                            else motion?.let { launch { settled(it)?.let { clip -> edits.withLock { media.addMotion(proxy.uri, clip) } } } }
                             return@launch
                         }
-                        proxy?.let { uri -> withContext(Dispatchers.IO) { kept.keepProxy(uri.toString()) } }
                         // Kept with the series as they come (the development may come after this process)
                         motion?.let { launch { it.await()?.let { clip -> withContext(Dispatchers.IO) { kept.keepClip(clip) } } } }
                         latePlace?.let { launch { it.await()?.let { fix -> withContext(Dispatchers.IO) { kept.keepPlace(fix) } } } }
-                        ticket.complete(Work.Stored(kept, motion, latePlace, edits, finished))
+                        ticket.complete(Work.Stored(kept, restored = false, motion, latePlace, proxy, edits, finished))
                     } else {
                         ticket.complete(Work.Gpu(gpu!!, taken, guide, orientation, takenAt, mirror, place, proxy, motion, latePlace, edits, finished))
                     }
@@ -330,6 +372,14 @@ class PhotoProcessor(private val context: Context, private val media: MediaFiles
         startService()
     }
 
+    /**
+     * The service started again while photos wait (the viewfinder shown: the system allows it now), in case it went – refused while the app was in the
+     * background, or stopped with the queue held back by heat or a low battery.
+     */
+    fun keepGoing() {
+        if (_queued.value > 0) startService()
+    }
+
     /** The service started (or none exists before Android 15); false when the system refused it now (the app in the background). */
     private fun startService(): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.VANILLA_ICE_CREAM) return true
@@ -340,17 +390,23 @@ class PhotoProcessor(private val context: Context, private val media: MediaFiles
 
     private fun done() = _queued.update { (it - 1).coerceAtLeast(0) }
 
+    /** The camera's photo saved for a series (D50) and its content's digest as the app last left it (null: not known, not checked). */
+    private class Proxy(val uri: Uri, @Volatile var digest: String?)
+
     /** A series waiting for the worker: on the GPU (with everything its photo needs) or on the storage; [edits] and [finished] guard its photo's file. */
     private sealed class Work(val edits: Mutex, val finished: java.util.concurrent.atomic.AtomicBoolean) {
         class Gpu(
             val series: Developer.Series, val taken: SeriesTaken, val guide: ByteArray?, val orientation: Int, val takenAt: Long, val mirror: Boolean,
-            val place: Location?, val proxy: Uri?, val motion: Deferred<MotionClip?>?, val latePlace: Deferred<Location?>?,
+            val place: Location?, val proxy: Proxy?, val motion: Deferred<MotionClip?>?, val latePlace: Deferred<Location?>?,
             edits: Mutex, finished: java.util.concurrent.atomic.AtomicBoolean,
         ) : Work(edits, finished)
 
-        /** [motion] and [latePlace] only when stored by this process (a restored series has them in its job). */
+        /**
+         * [restored]: left by an earlier process. [motion], [latePlace] and [proxy] only when stored by this process (a restored series has them in its
+         * job; this process' own proxy object follows the late place's edit).
+         */
         class Stored(
-            val stored: SeriesStore.Stored, val motion: Deferred<MotionClip?>?, val latePlace: Deferred<Location?>?,
+            val stored: SeriesStore.Stored, val restored: Boolean, val motion: Deferred<MotionClip?>?, val latePlace: Deferred<Location?>?, val proxy: Proxy? = null,
             edits: Mutex = Mutex(), finished: java.util.concurrent.atomic.AtomicBoolean = java.util.concurrent.atomic.AtomicBoolean(false),
         ) : Work(edits, finished)
     }
@@ -361,14 +417,15 @@ class PhotoProcessor(private val context: Context, private val media: MediaFiles
      */
     suspend fun resume() {
         scanned.await()
-        for ((ticket, stored) in restored) ticket.complete(Work.Stored(stored, null, null))
+        for ((ticket, stored) in restored) ticket.complete(Work.Stored(stored, restored = true, null, null))
         restored.clear()
     }
 
     /** One photo of the queue: developed (the GPU allowing), saved in place of its camera's photo, its motion video and place added. */
     private suspend fun develop(item: Work) {
-        // The phone warm or its battery low: the queue waits (the series are safe where they are); with nothing on the GPU the service may go meanwhile
-        if (constrained() != null) {
+        // The phone warm or its battery low: a series on the storage waits (it is safe there), with nothing on the GPU the service may go meanwhile. One
+        // the GPU holds already is developed: waiting would keep its memory and the service, and the work is the same later
+        if (item is Work.Stored && constrained() != null) {
             if (gpuSeries.availablePermits == GPU_SERIES) _paused.value = true
             while (constrained() != null) delay(CONSTRAINED_POLL_MS)
             if (_paused.value) {
@@ -384,7 +441,9 @@ class PhotoProcessor(private val context: Context, private val media: MediaFiles
                 val processed = developSeries(item.series, item.taken, item.guide, item.orientation, item.takenAt, item.mirror, "")
                 val place = item.place ?: item.latePlace?.let { settled(it) }
                 val clip = item.motion?.let { settled(it) }
-                saved = item.edits.withLock { save(processed, item.proxy, item.takenAt, place, clip).also { item.finished.set(true) } }
+                // Nothing in the gallery yet (the camera's photo couldn't be saved first) and nothing developed: the camera's photo then, if it can be
+                val fallback = item.guide?.let { g -> suspend { media.saveProxy(g, item.takenAt, item.orientation, item.taken.aspect, item.mirror, place) } }
+                saved = item.edits.withLock { save(processed, item.proxy, item.takenAt, place, clip, fallback, { _events.tryEmit(Event.LOST) }).also { item.finished.set(true) } } != null
             } finally {
                 gpuSeries.release()
                 done()
@@ -392,13 +451,34 @@ class PhotoProcessor(private val context: Context, private val media: MediaFiles
             is Work.Stored -> {
                 // Kept for a later start when the GPU can't take it now (a context refused, no memory for its frames) – unless tried too often already
                 var keep = false
+                val lost: () -> Unit = if (item.restored) ({ _earlierLost.update { it + 1 } }) else ({ _events.tryEmit(Event.LOST) })
                 try {
                     val job = item.stored.job
-                    // Its camera's photo: as kept, else (the process ended while it was saved) found by the photo's name
-                    val proxy = job.proxy?.toUri() ?: if (job.proxyPending) media.ownPhoto(FileNames.photo(job.takenAt)) else null
+                    // Its camera's photo: as this process saved it, as kept, else (the process ended while it was saved) found by the photo's name
+                    val proxy = item.proxy ?: job.proxy?.let { Proxy(it.toUri(), job.proxyDigest) }
+                        ?: if (job.proxyPending) media.ownPhoto(job.proxyName ?: FileNames.photo(job.takenAt))?.let { Proxy(it, null) } else null
+                    // The camera's photo kept with the series, saved when there is none in the gallery (read only then)
+                    val guide: suspend () -> Uri? = {
+                        item.stored.guide()?.let { g -> media.saveProxy(g, job.takenAt, job.orientation, job.aspect, job.mirror, job.place?.location()) }
+                    }
+                    // Ours written over the camera's photo already when the process ended (only the folder was left): nothing to do again
+                    if (proxy != null && job.replacedDigest != null && media.digest(proxy.uri) == job.replacedDigest) {
+                        Log.i(TAG, "Stored series saved already")
+                        // Its folder goes (finally below): the room left follows
+                        _events.tryEmit(Event.SAVED)
+                        return
+                    }
                     if (job.attempts >= MAX_ATTEMPTS) {
                         Log.w(TAG, "Stored series given up after ${job.attempts} attempts")
-                        if (proxy == null) _events.tryEmit(Event.LOST)
+                        // The camera's photo stays the photo, with the motion video; without one in the gallery, the camera's photo kept with the series
+                        val clip = item.motion?.let { settled(it) } ?: item.stored.clip()
+                        val photo = proxy?.uri ?: guide()
+                        if (photo == null) {
+                            lost()
+                        } else {
+                            clip?.let { item.edits.withLock { media.addMotion(photo, it) } }
+                            _events.tryEmit(Event.SAVED)
+                        }
                         return
                     }
                     val processed = gpuSeries.withPermit {
@@ -422,7 +502,8 @@ class PhotoProcessor(private val context: Context, private val media: MediaFiles
                     // The place and the video as this process heard them, else as the series kept them
                     val place = job.place?.location() ?: item.latePlace?.let { settled(it) } ?: item.stored.job.place?.location()
                     val clip = item.motion?.let { settled(it) } ?: item.stored.clip()
-                    saved = item.edits.withLock { save(processed, proxy, job.takenAt, place, clip).also { item.finished.set(true) } }
+                    val photo = item.edits.withLock { save(processed, proxy, job.takenAt, place, clip, guide, lost, { item.stored.keepReplacing(it) }) { withContext(Dispatchers.IO) { item.stored.markSaved() } }.also { item.finished.set(true) } }
+                    saved = photo != null
                 } finally {
                     if (!keep) item.stored.delete()
                     onStorage.decrementAndGet()
@@ -438,27 +519,35 @@ class PhotoProcessor(private val context: Context, private val media: MediaFiles
     private suspend fun <T> settled(value: Deferred<T?>): T? = withTimeoutOrNull(SETTLE_MS) { value.await() }
 
     /**
-     * The developed photo saved: in place of the camera's photo when there is one, else as a photo of its own; the camera's photo stays when the
-     * development failed. Returns whether a photo is there.
+     * The developed photo saved: in place of the camera's photo when there is one (and nobody changed it since: else next to it), else as a photo of its
+     * own; the camera's photo stays when the development failed, or – none in the gallery – is saved now by [fallback]. Returns the photo's address;
+     * null (and [lost] said) when there is none.
      */
-    private suspend fun save(processed: Processed?, proxy: Uri?, takenAt: Long, place: Location?, clip: MotionClip?): Boolean {
+    private suspend fun save(
+        processed: Processed?, proxy: Proxy?, takenAt: Long, place: Location?, clip: MotionClip?, fallback: (suspend () -> Uri?)?, lost: () -> Unit,
+        replacing: (String) -> Unit = {}, onSaved: suspend () -> Unit = {},
+    ): Uri? {
         val saved: Uri? = when {
-            processed == null && proxy == null -> null
-            processed == null -> proxy?.also { Log.w(TAG, "Not developed: the camera's photo stays") }
+            processed == null && proxy == null -> fallback?.invoke()?.also { Log.w(TAG, "Not developed: the camera's photo saved") }
+            processed == null -> proxy?.uri?.also { Log.w(TAG, "Not developed: the camera's photo stays") }
             proxy == null -> media.saveProcessed(processed.bytes, takenAt, processed.exif, place)
-            else -> when (media.replaceProcessed(proxy, processed.bytes, processed.exif, place)) {
-                MediaFiles.Replaced.REPLACED -> proxy
-                MediaFiles.Replaced.KEPT -> proxy.also { Log.w(TAG, "Not written over the camera's photo, which stays") }
-                // Neither could be written back: ours as a photo of its own
-                MediaFiles.Replaced.BROKEN -> media.saveProcessed(processed.bytes, takenAt, processed.exif, place)
+            else -> when (media.replaceProcessed(proxy.uri, processed.bytes, processed.exif, place, proxy.digest, replacing)) {
+                MediaFiles.Replaced.REPLACED -> proxy.uri
+                MediaFiles.Replaced.KEPT -> proxy.uri.also { Log.w(TAG, "Not written over the camera's photo, which stays") }
+                // Edited since it was saved: that edit stays, ours is saved next to it (decision of 9 Dec 2026)
+                MediaFiles.Replaced.CHANGED -> media.saveProcessed(processed.bytes, takenAt, processed.exif, place).also { Log.i(TAG, "Camera's photo changed since: ours saved next to it") }
+                // Neither could be written back: ours as a photo of its own, then the cut one goes (kept, with its copy, if ours can't be saved either)
+                MediaFiles.Replaced.BROKEN -> media.saveProcessed(processed.bytes, takenAt, processed.exif, place)?.also { media.dropBroken(proxy.uri) }
             }
         }
         if (saved == null) {
-            _events.tryEmit(Event.LOST)
-            return false
+            lost()
+            return null
         }
+        // Before the motion video (seconds of writing): a process ending now doesn't develop the photo again
+        onSaved()
         clip?.let { media.addMotion(saved, it) }
-        return true
+        return saved
     }
 
     /**
@@ -538,9 +627,12 @@ class PhotoProcessor(private val context: Context, private val media: MediaFiles
         val options = BitmapFactory.Options().apply {
             inSampleSize = GUIDE_SUBSAMPLE
             inPreferredColorSpace = ColorSpace.get(ColorSpace.Named.SRGB)
+            inPreferredConfig = Bitmap.Config.ARGB_8888
         }
         val bitmap = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size, options) ?: return null
         try {
+            // Four bytes a pixel, rows without padding, as read below (another config would be read as garbage)
+            if (bitmap.config != Bitmap.Config.ARGB_8888 || bitmap.rowBytes != bitmap.width * 4) return null
             val w = bitmap.width
             val h = bitmap.height
             val bytes = ByteBuffer.allocate(bitmap.byteCount).also { bitmap.copyPixelsToBuffer(it) }.array()

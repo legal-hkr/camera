@@ -229,6 +229,11 @@ class ViewfinderViewModel(app: Application) : AndroidViewModel(app) {
     /** A photo the camera started taking never came (it says nothing about it otherwise). */
     val photoLost: SharedFlow<Unit> = _photoLost
 
+    /** Photos of an earlier start (their series kept on the storage) that couldn't be saved: said once, without asking to take them again. */
+    val earlierPhotosLost: StateFlow<Int> = application.processor.earlierLost
+
+    fun earlierPhotosLostSaid() = application.processor.earlierLostSaid()
+
     private val _refused = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
     /** A recording refused because the phone is too hot. */
     val refused: SharedFlow<Unit> = _refused
@@ -324,6 +329,9 @@ class ViewfinderViewModel(app: Application) : AndroidViewModel(app) {
             }
         }
     }
+
+    /** The viewfinder came to the front: photos waiting for their development get their service again. */
+    fun keepProcessing() = application.processor.keepGoing()
 
     private var burstJob: Job? = null
     /** The shutter (or a volume key) is held: a burst starting after it was let go stops at once. */
@@ -1637,6 +1645,8 @@ class ViewfinderViewModel(app: Application) : AndroidViewModel(app) {
             else -> processor.unavailable()
         }
         val own = photoMode && notOwn == null
+        // Why a photo asked for in Photo is the camera's own, for the log (a switch turned off isn't news)
+        if (photoMode && notOwn != null && ui.settings.ownProcessing) Log.i(TAG, "Camera's own photo: $notOwn")
         // In the app's scope: a viewfinder going away right after the shutter (the lock screen's when the screen goes off) doesn't cancel the photo
         application.appScope.launch {
             shots.withLock {

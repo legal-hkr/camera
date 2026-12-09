@@ -88,6 +88,9 @@ class QualityTests(context: Context, private val preview: PreviewHost) {
     // Where the series-to-disk test writes its frames (the app's own series would wait there, D56)
     private val seriesDir = File(context.noBackupFilesDir, "series_test")
 
+    // What a run the app didn't finish left (about 600 MB) goes when the tests are made again; the test itself waits for it
+    private val leftovers = Thread { seriesDir.deleteRecursively() }.apply { if (seriesDir.exists()) start() }
+
     private val manager = context.getSystemService(CameraManager::class.java)
     private val sensors = context.getSystemService(SensorManager::class.java)
     private val resolver = context.contentResolver
@@ -115,9 +118,13 @@ class QualityTests(context: Context, private val preview: PreviewHost) {
         val size = largest(lens.chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP), ImageFormat.RAW_SENSOR) ?: return buildJsonObject { put("skipped", "no RAW_SENSOR") }
         val frames = 8
         val surface = preview.surface(previewSize(map(chars)))
+        withContext(Dispatchers.IO) { leftovers.join() }
         seriesDir.deleteRecursively()
         seriesDir.mkdirs()
         val freeBefore = StatFs(seriesDir.path).availableBytes
+        // Three series and the room the app itself always leaves (D56): the test doesn't fill the phone
+        val needed = 3L * frames * size.width * size.height * 2 + 2_000_000_000L
+        if (freeBefore < needed) return buildJsonObject { put("skipped", "not enough free space (${freeBefore / 1_000_000} MB, needs ${needed / 1_000_000} MB)") }
         return try {
             manager.withCamera(id) { device, thread ->
                 ImageQueue(imageReader(size.width, size.height, ImageFormat.RAW_SENSOR, frames + 2), thread).use { queue ->
@@ -224,8 +231,9 @@ class QualityTests(context: Context, private val preview: PreviewHost) {
                 if (target == queue.reader.surface) lost.incrementAndGet()
             }
         })
-        repeat(frames) {
-            val image = withTimeoutOrNull(10_000) { queue.next(11_000) } ?: return@repeat
+        // A frame that doesn't come ends the waiting: the rest of the burst won't come either (not 10 s for each)
+        for (n in 0 until frames) {
+            val image = withTimeoutOrNull(10_000) { queue.next(11_000) } ?: break
             arrivals += SystemClock.elapsedRealtimeNanos()
             pending.send(image)
         }
@@ -831,7 +839,7 @@ class QualityTests(context: Context, private val preview: PreviewHost) {
                 put("gpu", gpu)
             }
             // Next to the scene's files too: the app's report keeps only a test's last run, and a walk has many scenes
-            runCatching {
+            val _ = runCatching {
                 withContext(Dispatchers.IO) {
                     Media.writeDownload(resolver, folder, "report.json", "application/json") { it.write(Json.encodeToString(JsonObject.serializer(), result).toByteArray()) }
                 }

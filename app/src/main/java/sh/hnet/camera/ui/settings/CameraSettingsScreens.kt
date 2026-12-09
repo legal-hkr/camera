@@ -105,13 +105,14 @@ fun PhotosSettingsScreen(onBack: () -> Unit) {
         SettingsGroup {
             row { shapes ->
                 ChoiceRow(shapes, stringResource(R.string.label_setting_motion_photo), MotionPhoto.entries, settings.motionPhoto, { stringResource(motionName(it)) }, { scope.launch { preferences.setMotionPhoto(it) } }) {
-                    Icon(painterResource(motionIcon(it)), contentDescription = null, modifier = Modifier.size(20.dp))
+                    Icon(painterResource(motionIcon(it, filled = true)), contentDescription = null, modifier = Modifier.size(20.dp))
                 }
             }
             if (cameras.isEmpty() || cameras.any { it.jpegR.isNotEmpty() }) row { shapes ->
                 SettingsSwitchRow(shapes, R.drawable.ic_hdr_on, stringResource(R.string.label_setting_ultra_hdr), settings.ultraHdr, { scope.launch { preferences.setUltraHdr(it) } }, stringResource(R.string.desc_setting_ultra_hdr))
             }
-            if (cameras.isEmpty() || cameras.any { it.raw != null }) row { shapes ->
+            // Only where it can work: the series' raw streams are taken only as the camera confirms them (Android 15+ session queries)
+            if (cameras.isEmpty() || cameras.any { it.raw != null && it.sessionQueries }) row { shapes ->
                 SettingsSwitchRow(
                     shapes, R.drawable.ic_tune, stringResource(R.string.label_setting_own_processing), settings.ownProcessing,
                     { scope.launch { preferences.setOwnProcessing(it) } }, stringResource(R.string.desc_setting_own_processing),
@@ -199,7 +200,7 @@ fun ControlsSettingsScreen(onBack: () -> Unit) {
         SettingsGroup(stringResource(R.string.title_setting_on_picture)) {
             row { shapes ->
                 ChoiceRow(shapes, stringResource(R.string.label_setting_grid), Grid.entries, settings.grid, { stringResource(gridName(it)) }, { scope.launch { preferences.setGrid(it) } }) {
-                    Icon(painterResource(gridIcon(it)), contentDescription = null, modifier = Modifier.size(20.dp))
+                    Icon(painterResource(gridIcon(it, filled = true)), contentDescription = null, modifier = Modifier.size(20.dp))
                 }
             }
             row { shapes ->
