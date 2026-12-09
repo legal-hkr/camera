@@ -2,6 +2,7 @@ Camera takes photos and videos at the best quality your phone’s hardware allow
 
 Photos:
 - Ultra HDR at each camera’s full default resolution, with zero shutter lag
+- Optional own processing: each photo merged on the phone from 8 RAW frames, with less noise and more detail, in the tones and colors of the phone’s own photo, which is saved at once and replaced by the processed one when it’s ready
 - Motion photos (off, auto or on), in Google’s standard format
 - 4:3, 16:9 and 1:1 aspect ratios, flash with adjustable strength, a screen flash for selfies, and optional mirrored selfies
 - A 3- or 10-second timer, optionally counted down with the flash LED

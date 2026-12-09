@@ -2,6 +2,7 @@ Aparat robi zdjęcia i filmy w najlepszej jakości, na jaką pozwala sprzęt tel
 
 Zdjęcia:
 - Ultra HDR w pełnej domyślnej rozdzielczości każdej kamery, bez opóźnienia migawki
+- Opcjonalne własne przetwarzanie: aplikacja składa każde zdjęcie z 8 klatek RAW, z mniejszym szumem i większą liczbą szczegółów, w tonacji i kolorach zdjęcia z aparatu telefonu; to zdjęcie jest zapisywane od razu i zastępowane, gdy przetworzone jest gotowe
 - Zdjęcia ruchome (wyłączone, automatyczne albo włączone) w standardowym formacie Google
 - Proporcje 4:3, 16:9 i 1:1, lampa z regulacją mocy, błysk ekranu przy selfie i opcjonalnie selfie jak w lustrze
 - Samowyzwalacz 3 albo 10 s, opcjonalnie z odliczaniem diodą lampy
@@ -29,7 +30,7 @@ A także:
 - Zdjęcia i filmy dla innych aplikacji, z przeglądem przed przekazaniem
 - Skróty Selfie, Wideo i Kod QR
 - Siatka, poziomica i przyciski głośności jako spust albo zoom
-- Przy przegrzaniu, połączeniu i braku miejsca nagrywanie jest zatrzymywane, a film zapisywany; przy rozładowanej baterii lampa jest wyłączona
+- Przy przegrzaniu, połączeniu albo braku miejsca nagrywanie jest zatrzymywane, a film zapisywany; przy rozładowanej baterii lampa jest wyłączona
 - Kopia zapasowa ustawień w wybranym pliku
 - Język polski lub angielski, niezależnie od języka systemu
 - Wygląd Material 3 Expressive w kolorach systemu

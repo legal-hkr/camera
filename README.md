@@ -2,7 +2,7 @@
 
 A private camera for Android: Ultra HDR photos, motion photos, HDR video, Pro controls with RAW, and QR codes, with no Internet access.
 
-**Current version**: v0.3.0
+**Current version**: v0.4.0
 
 Source code and releases: [git.hnet.sh/hkr/camera](https://git.hnet.sh/hkr/camera)
 
@@ -17,6 +17,7 @@ Camera takes photos and videos at the best quality the phone’s hardware allows
 ### Photos
 
 - Ultra HDR at each camera’s full default resolution, with zero shutter lag
+- Optional own processing: each photo merged on the phone from 8 RAW frames, with less noise and more detail, in the tones and colors of the phone’s own photo, which is saved at once and replaced by the processed one when it’s ready
 - Motion photos (off, auto or on), in Google’s standard format
 - 4:3, 16:9 and 1:1 aspect ratios, flash with adjustable strength, a screen flash for selfies, and optional mirrored selfies
 - A 3- or 10-second timer, optionally counted down with the flash LED
@@ -67,7 +68,7 @@ cd camera
 
 Set the Android SDK path in `local.properties` (`sdk.dir=…`) first. Unit tests run with `./gradlew test`.
 
-The repository also holds `:diag` (Camera diagnostics, `sh.hnet.camera.diag`), a separate tool that reads what the phone’s cameras offer and tests it with real captures, `:capabilities`, the capability detection both apps share, and `:processing`, the photo processing on the GPU (OpenGL ES 3.1) both apps use. The diagnostics app is not released.
+The repository also holds `:diag` (Camera diagnostics, `sh.hnet.camera.diag`), a separate tool that reads what the phone’s cameras offer and tests it with real captures; `:capabilities`, the capability detection both apps share; and `:processing`, the GPU photo processing (OpenGL ES 3.1) both apps use. The diagnostics app is not released.
 
 ## Contributing
 

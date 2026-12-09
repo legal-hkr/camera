@@ -1,0 +1,13 @@
+v0.4.0
+
+Nowości:
+- Własne przetwarzanie zdjęć (Ustawienia › Zdjęcia, domyślnie wyłączone): zdjęcie z 8 klatek RAW, z mniejszym szumem i większą szczegółowością, w tonacji i kolorach telefonu
+- Odczyt małych kodów QR
+
+Zmiany:
+- Zdjęcia ruchome są domyślnie wyłączone, także po aktualizacji przy niezmienionym ustawieniu
+- Długie naświetlanie w „Pro” startuje, gdy telefon znieruchomieje
+- Wypełnione ikony w menu i panelach
+
+Poprawki:
+- Komunikaty w ustawieniach nie zasłaniają już paska nawigacji

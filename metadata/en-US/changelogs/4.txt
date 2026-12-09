@@ -1,0 +1,13 @@
+v0.4.0
+
+New:
+- Own photo processing (Settings › Photos, off by default): each photo merged from 8 RAW frames, with less noise and more detail, in the phone’s own tones and colors
+- Small QR codes are now recognized
+
+Changes:
+- Motion photos are off by default, also after updating if the setting was never changed
+- Long exposures in Pro start once the phone is still
+- Filled icons in menus and panels
+
+Fixes:
+- Messages in settings no longer cover the navigation bar
