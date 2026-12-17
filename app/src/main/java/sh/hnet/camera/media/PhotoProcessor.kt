@@ -558,10 +558,19 @@ class PhotoProcessor(private val context: Context, private val media: MediaFiles
         series: Developer.Series, taken: SeriesTaken, guide: ByteArray?, orientation: Int, takenAt: Long, mirror: Boolean, where: String,
     ): Processed? = withContext(Dispatchers.IO) {
         val started = System.currentTimeMillis()
+        // The photo's full-size copy (D58) let go as soon as the development is over, 48 MB outside the Java heap; a decoding that ends after it
+        // (the development didn't wait or failed first) lets its own go
+        val fullLock = Any()
+        var over = false
+        var full: Bitmap? = null
         try {
             val gpu = developer() ?: return@withContext null
             // The camera's own photo (D45) decoded meanwhile, waited for only once the exposure is known
-            val photo = guide?.let { bytes -> async(Dispatchers.Default) { guideOf(bytes, taken.zoom) } }
+            val photo = guide?.let { bytes ->
+                async(Dispatchers.Default) {
+                    guideOf(bytes, taken.zoom)?.also { image -> synchronized(fullLock) { if (over) image.full?.recycle() else full = image.full } }
+                }
+            }
             var photoCame = false
             val guideImage = photo?.let { { runBlocking { withTimeoutOrNull(GUIDE_DECODE_MS) { it.await() } }.also { image -> photoCame = image != null } } }
             val developed = gpu.develop(series, Look(), { _, _ -> }, guideImage)
@@ -588,6 +597,11 @@ class PhotoProcessor(private val context: Context, private val media: MediaFiles
             null
         } finally {
             series.close()
+            synchronized(fullLock) {
+                over = true
+                full?.recycle()
+                full = null
+            }
         }
     }
 
@@ -620,7 +634,8 @@ class PhotoProcessor(private val context: Context, private val media: MediaFiles
 
     /**
      * The camera's own JPEG as the development's [GuideImage]: half its size (the decoder's own subsampling), converted to sRGB by the decoder,
-     * lying as stored (the camera was asked for no turn).
+     * lying as stored (the camera was asked for no turn); with it the photo at full size for the detail (D58), decoded again (half the size lost the
+     * phone's finest detail; a full-size copy on the Java heap would be 48 MB) – without it the picture keeps its own detail.
      */
     private fun guideOf(jpeg: ByteArray, zoom: Double): GuideImage? = runCatching {
         // In sRGB as our picture is: the camera's photo is Display P3, and its values read as sRGB gave a gray sky
@@ -636,15 +651,28 @@ class PhotoProcessor(private val context: Context, private val media: MediaFiles
             val w = bitmap.width
             val h = bitmap.height
             val bytes = ByteBuffer.allocate(bitmap.byteCount).also { bitmap.copyPixelsToBuffer(it) }.array()
-            // D46: its gain map too (the decoder reads it with the photo), the scene's boost our map follows; one that can't be read leaves the photo
-            GuideImage.fromRgba(bytes, w, h, zoom, GUIDE_SUBSAMPLE, bitmap.gainmap?.let { runCatching { GuideGain.from(it) }.getOrNull() })
+            // D58: the photo at full size too, for the detail matched place by place (a picture of another config isn't what the GPU takes)
+            val full = runCatching {
+                BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size, BitmapFactory.Options().apply {
+                    inPreferredColorSpace = ColorSpace.get(ColorSpace.Named.SRGB)
+                    inPreferredConfig = Bitmap.Config.ARGB_8888
+                })
+            }.getOrNull()?.let { if (it.config == Bitmap.Config.ARGB_8888) it else null.also { _ -> it.recycle() } }
+            try {
+                // D46: its gain map too (the decoder reads it with the photo), the scene's boost our map follows; one that can't be read leaves the photo
+                GuideImage.fromRgba(bytes, w, h, zoom, GUIDE_SUBSAMPLE, bitmap.gainmap?.let { runCatching { GuideGain.from(it) }.getOrNull() }, full)
+            } catch (e: Throwable) {
+                full?.recycle()
+                throw e
+            }
         } finally {
             bitmap.recycle()
         }
     }.onFailure { Log.w(TAG, "Camera's photo not decoded: ${it.javaClass.simpleName}") }.getOrNull()
 
     /**
-     * The developed picture cut to the photo's framing (the lens' crop or the zoom, then the aspect – as the DNG's crop is, [DngCrop.framing]) and mirrored
+     * The developed picture cut to the photo's framing – the phone photo's frame where it guided the picture (D61 A: its own pixels, no upscaling; the
+     * phone frames a little narrower than our frames), else the lens' crop or the zoom; then the aspect, as the DNG's crop is ([DngCrop.framing]) – and mirrored
      * where asked (left to right as the photo is seen: across the stored rows when the EXIF turns it a quarter), its gain map with it, as a JPEG. The
      * pixels stay as the sensor lies; the EXIF turns them, as the camera's own photos.
      */
@@ -653,7 +681,13 @@ class PhotoProcessor(private val context: Context, private val media: MediaFiles
         val h = developed.height
         val base = createBitmap(w, h, Bitmap.Config.ARGB_8888)
         base.copyPixelsFromBuffer(developed.rgba.position(0))
-        val (fx, fy, fw, fh) = DngCrop.framing(0.0, 0.0, w.toDouble(), h.toDouble(), taken.zoom, taken.aspect, taken.cropShare).map { it.toInt() }
+        val frame = developed.frame
+        val framing = if (frame != null) {
+            DngCrop.framing(frame[0].toDouble(), frame[1].toDouble(), (frame[2] - frame[0]).toDouble(), (frame[3] - frame[1]).toDouble(), 1.0, taken.aspect)
+        } else {
+            DngCrop.framing(0.0, 0.0, w.toDouble(), h.toDouble(), taken.zoom, taken.aspect, taken.cropShare)
+        }
+        val (fx, fy, fw, fh) = framing.map { it.toInt() }
         val x = fx.coerceIn(0, w - 1)
         val y = fy.coerceIn(0, h - 1)
         val cw = fw.coerceIn(1, w - x)

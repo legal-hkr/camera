@@ -2,6 +2,7 @@ package sh.hnet.camera.processing
 
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Test
 
 /** The processor's share of the development against the computer prototype's numbers (NumPy/OpenCV on the owner's Pixel 9 Pro DNG of 26 Nov 2026). */
@@ -91,25 +92,35 @@ class MathTest {
         assertEquals(1.0, LensNormalization.normalize(d, 200f, 150f, 300f, 400, 300, 0, 0)!!, 1e-12)
     }
 
-    /** The detail photo's bicubic sample (17 Dec 2026) against OpenCV's remap (INTER_CUBIC, the edge replicated) on a 6 × 5 picture. */
+    /**
+     * D61: the phone photo's frame on ours for a scale and a shift – the photo (800 × 600 at full size) over our 1000 × 750 at 0.9 of its pixels per ours,
+     * shifted (10, −5): inside it 40 of our pixels from its edge for x in 84.4–893.3 and y in 87.2–673.9, found on the 8-pixel grid's centers.
+     */
     @Test
-    fun bicubicLikeOpenCv() {
-        val rgb = intArrayOf(
-            229, 74, 139, 65, 169, 241, 149, 160, 6, 175, 38, 106, 175, 205, 188, 249, 98, 229, 95, 148, 10, 198, 147, 86, 106, 39, 66, 45, 171, 213,
-            69, 57, 167, 14, 55, 81, 215, 178, 153, 39, 52, 76, 215, 72, 250, 223, 161, 50, 161, 172, 112, 17, 38, 233, 221, 1, 89, 127, 242, 6,
-            60, 6, 143, 25, 94, 210, 249, 33, 166, 204, 12, 189, 124, 57, 33, 149, 199, 30, 72, 119, 202, 209, 3, 220, 147, 136, 122, 82, 133, 77,
-        )
-        val guide = GuideImage(6, 5, ByteArray(rgb.size) { rgb[it].toByte() })
-        val expected = mapOf(
-            (0.0 to 0.0) to intArrayOf(229, 74, 139), (1.25 to 2.5) to intArrayOf(67, 119, 69), (2.40625 to 1.15625) to intArrayOf(88, 91, 143),
-            (4.96875 to 3.5) to intArrayOf(162, 70, 129), (0.5 to 4.0) to intArrayOf(144, 136, 15), (3.0 to 0.75) to intArrayOf(56, 142, 206),
-            // Outside the near edge (replicated) and past white (clamped)
-            (-0.40625 to -0.28125) to intArrayOf(255, 55, 142),
-        )
-        for ((at, want) in expected) {
-            val got = FloatArray(3)
-            Guided.Registration.bicubic(guide, at.first, at.second, got)
-            for (c in 0 until 3) assertEquals("$at channel $c", want[c].toFloat(), got[c] * 255f, 1.01f)
-        }
+    fun phoneFrame() {
+        val guide = GuideImage(400, 300, ByteArray(400 * 300 * 3))
+        val placement = Guided.Placement(guide, 1000, 750, 0.9, 10.0, -5.0, 1.0, 1.0)
+        assertArrayEquals(intArrayOf(88, 88, 889, 673), placement.frame())
+        // Denser than ours (between the lenses' stops) it covers less of ours and is still its frame: 1.7 of its pixels per ours, inside it 40 of ours from its edge for x 304.7–695.3, y 238.5–511.5
+        assertArrayEquals(intArrayOf(312, 240, 689, 505), Guided.Placement(guide, 1000, 750, 1.7, 0.0, 0.0, 1.0, 1.0).frame())
+        // Mostly outside ours is a placement gone wrong (under half its own area on ours)
+        assertNull(Guided.Placement(guide, 1000, 750, 0.9, -600.0, 0.0, 1.0, 1.0).frame())
+        // Reaching past our edge: up to it, not to the grid's last place
+        assertArrayEquals(intArrayOf(0, 0, 1000, 750), Guided.Placement(guide, 1000, 750, 0.5, 0.0, 0.0, 1.0, 1.0).frame())
+    }
+
+    /** D58: an octave's median gain over the blocks wholly inside the photo's frame, NumPy's median of an even count. */
+    @Test
+    fun detailMedian() {
+        // 6 × 4 blocks of two channels: the first channel the block's index, the second its negative
+        val blocks = FloatArray(6 * 4 * 2) { if (it % 2 == 0) (it / 2).toFloat() else -(it / 2).toFloat() }
+        // Octave 1 (blocks of 8 picture pixels): the frame 10–40 across, 9–30 down holds blocks 2–4 of row 2 (14, 15, 16)
+        val frame = intArrayOf(10, 9, 40, 30)
+        assertEquals(15f, LocalDetail.median(blocks, 6, 4, 2, 0, 2, frame), 0f)
+        assertEquals(-15f, LocalDetail.median(blocks, 6, 4, 2, 1, 2, frame), 0f)
+        // Without a frame all 24: (11 + 12) / 2
+        assertEquals(11.5f, LocalDetail.median(blocks, 6, 4, 2, 0, 1, null), 0f)
+        // A frame with no whole block: no change
+        assertEquals(1f, LocalDetail.median(blocks, 6, 4, 2, 0, 2, intArrayOf(9, 9, 15, 15)), 0f)
     }
 }

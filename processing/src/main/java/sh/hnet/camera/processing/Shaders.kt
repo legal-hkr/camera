@@ -983,8 +983,9 @@ void main() {
 
     /** The phone's look's programs, compiled with the warm-up (it develops without a photo of the phone). */
     val PHONE_PROGRAMS: List<String> get() = listOf(
-        PHONE_LOG, PHONE_MEDIAN, PHONE_ABOVE, PHONE_PRODUCTS, PHONE_CROSS, FLATNESS, PHONE_LIFT, PHONE_CURVE, PHONE_APPLY, COLOR_GRID, DETAIL_LIGHTNESS, DETAIL_SQUARE, DETAIL_COLLAPSE, DETAIL_FINISH, pyrDown("r32f"), boxDirect("r32f"), boxRows("r32f"), boxColumns("r32f"),
-        GAIN_FROM_SCENE, DOWN_MEAN_SINGLE,
+        PHONE_LOG, PHONE_MEDIAN, PHONE_ABOVE, PHONE_PRODUCTS, PHONE_CROSS, FLATNESS, PHONE_LIFT, PHONE_CURVE, PHONE_APPLY, COLOR_GRID, DETAIL_LIGHTNESS, DETAIL_FINISH, pyrDown("r32f"), boxDirect("r32f"), boxRows("r32f"), boxColumns("r32f"),
+        GAIN_FROM_SCENE, DOWN_MEAN_SINGLE, D58_PHONE_LIGHTNESS, D58_ENERGY, D58_SIDE_SQUARE, D58_GAIN_BLOCKS, D58_MOVED, D58_COLLAPSE, gaussRows("r32f"),
+        gaussColumns("r32f"), gaussRows("rgba32f"), gaussColumns("rgba32f"),
     )
 
     /**
@@ -1074,78 +1075,6 @@ void main() {
 }
 """
 
-    /** An octave of the lightness squared (this level minus the next one up-sampled), for its local amplitude. */
-    const val DETAIL_SQUARE = HEAD + GRID + UP + """
-layout(binding = 0) uniform sampler2D level;
-layout(binding = 1) uniform sampler2D coarser;
-layout(r32f, binding = 0) writeonly uniform highp image2D dst;
-uniform ivec2 size;
-uniform ivec2 coarserSize;
-void main() {
-    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
-    if (p.x >= size.x || p.y >= size.y) return;
-    float band = texelFetch(level, p, 0).r - up(coarser, p, coarserSize).r;
-    imageStore(dst, p, vec4(band * band));
-}
-"""
-
-    /**
-     * One step of collapsing the lightness' pyramid with the phone's detail: the coarser result up-sampled plus this level's octave times its gain – the
-     * table (lightness rows × amplitude columns, bilinear between their centers, held at the ends) at the place's lightness (the base level stretched
-     * as OpenCV's linear resize) and the octave's amplitude (the root of its blurred square, plus 0.001).
-     */
-    const val DETAIL_COLLAPSE = HEAD + GRID + UP + """
-layout(binding = 0) uniform sampler2D level;
-layout(binding = 1) uniform sampler2D coarser;
-layout(binding = 2) uniform sampler2D collapsed;
-layout(binding = 3) uniform sampler2D squared;
-layout(binding = 4) uniform sampler2D baseLevel;
-layout(r32f, binding = 0) writeonly uniform highp image2D dst;
-uniform ivec2 size;
-uniform ivec2 coarserSize;
-uniform ivec2 baseSize;
-uniform float table[24];
-uniform float lightAt[6];
-uniform float amplitudeAt[4];
-float baseAt(ivec2 p) {
-    vec2 at = (vec2(p) + 0.5) * vec2(baseSize) / vec2(size) - 0.5;
-    vec2 b = floor(at);
-    vec2 f = at - b;
-    ivec2 i0 = ivec2(b);
-    ivec2 a = clamp(i0, ivec2(0), baseSize - 1);
-    ivec2 c = clamp(i0 + 1, ivec2(0), baseSize - 1);
-    if (at.x < 0.0) f.x = 0.0;
-    if (at.y < 0.0) f.y = 0.0;
-    if (i0.x >= baseSize.x - 1) f.x = 0.0;
-    if (i0.y >= baseSize.y - 1) f.y = 0.0;
-    float top = mix(texelFetch(baseLevel, ivec2(a.x, a.y), 0).r, texelFetch(baseLevel, ivec2(c.x, a.y), 0).r, f.x);
-    float bottom = mix(texelFetch(baseLevel, ivec2(a.x, c.y), 0).r, texelFetch(baseLevel, ivec2(c.x, c.y), 0).r, f.x);
-    return mix(top, bottom, f.y);
-}
-// NumPy's interp onto the indices 0 … n − 1 of increasing centers (held at the ends)
-float position(float v, float centers[6], int n) {
-    if (v <= centers[0]) return 0.0;
-    for (int i = 1; i < n; i++) if (v <= centers[i]) return float(i - 1) + (v - centers[i - 1]) / (centers[i] - centers[i - 1]);
-    return float(n - 1);
-}
-void main() {
-    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
-    if (p.x >= size.x || p.y >= size.y) return;
-    float band = texelFetch(level, p, 0).r - up(coarser, p, coarserSize).r;
-    float amplitude = sqrt(max(texelFetch(squared, p, 0).r, 0.0)) + 1e-3;
-    float fi = position(baseAt(p), lightAt, 6);
-    float logs[6] = float[6](log(amplitudeAt[0]), log(amplitudeAt[1]), log(amplitudeAt[2]), log(amplitudeAt[3]), 0.0, 0.0);
-    float fj = position(log(amplitude), logs, 4);
-    int i0 = min(int(floor(fi)), 4);
-    int j0 = min(int(floor(fj)), 2);
-    float di = fi - float(i0);
-    float dj = fj - float(j0);
-    float gain = table[i0 * 4 + j0] * (1.0 - di) * (1.0 - dj) + table[(i0 + 1) * 4 + j0] * di * (1.0 - dj)
-        + table[i0 * 4 + j0 + 1] * (1.0 - di) * dj + table[(i0 + 1) * 4 + j0 + 1] * di * dj;
-    imageStore(dst, p, vec4(up(collapsed, p, coarserSize).r + gain * band));
-}
-"""
-
     /**
      * The phone's colors place by place ([ColorGrid]): each pixel in Oklab through its 24 cells' affine transforms (4 places × 2 lightness bins × 3 hue
      * bins: the two nearest sectors and the near-gray one, soft by angle and chroma), the change capped at [cap] and weighed by the fade (as
@@ -1220,6 +1149,244 @@ void main() {
     float n = length(d);
     d *= min(1.0, cap / max(n, 1e-9)) * fadeAt(fade, fadeSize, size, p);
     imageStore(dst, p, vec4(fromOklab(lab + d), 1.0));
+}
+"""
+
+    /**
+     * D58: a map of [factor]-pixel blocks ([small], [smallSize]) stretched back over the picture – linear between the blocks' centers, the edges held (the
+     * prototype's `detail_d58.stretch`); four channels.
+     */
+    private const val BLOCKS_AT = """
+vec4 blocksAt(highp sampler2D small, ivec2 smallSize, int factor, ivec2 p) {
+    vec2 at = (vec2(p) + 0.5) / float(factor) - 0.5;
+    vec2 base = floor(at);
+    vec2 f = at - base;
+    ivec2 i0 = ivec2(base);
+    ivec2 a = clamp(i0, ivec2(0), smallSize - 1);
+    ivec2 b = clamp(i0 + 1, ivec2(0), smallSize - 1);
+    if (at.x < 0.0) f.x = 0.0;
+    if (at.y < 0.0) f.y = 0.0;
+    if (i0.x >= smallSize.x - 1) f.x = 0.0;
+    if (i0.y >= smallSize.y - 1) f.y = 0.0;
+    vec4 top = mix(texelFetch(small, ivec2(a.x, a.y), 0), texelFetch(small, ivec2(b.x, a.y), 0), f.x);
+    vec4 bottom = mix(texelFetch(small, ivec2(a.x, b.y), 0), texelFetch(small, ivec2(b.x, b.y), 0), f.x);
+    return mix(top, bottom, f.y);
+}
+"""
+
+    /**
+     * D58: the gains of a place's bright and dark side – the root of the phone's local energy over ours ([energy]: phone bright², ours bright², phone
+     * dark², ours dark², blocks blurred, stretched back), at most [capLow] where our side is faint (its amplitude, twice the root of its square blurred
+     * – [bright], [dark] –, under [capFrom], the full range from [capFull]: there it is mostly noise and the phone's own is its sharpening's), within
+     * [low]–[high].
+     */
+    private const val D58_GAINS = BLOCKS_AT + """
+layout(binding = 0) uniform sampler2D energy;
+layout(binding = 1) uniform sampler2D bright;
+layout(binding = 2) uniform sampler2D dark;
+uniform ivec2 energySize;
+uniform int energyFactor;
+uniform float low;
+uniform float high;
+uniform float energyFloor;
+uniform float capLow;
+uniform float capFrom;
+uniform float capFull;
+float side(float phone, float ours, float squared) {
+    float g = sqrt(phone / max(ours, energyFloor));
+    float amp = 2.0 * sqrt(max(squared, 0.0));
+    float cap = capLow + (high - capLow) * clamp((amp - capFrom) / (capFull - capFrom), 0.0, 1.0);
+    return clamp(min(g, cap), low, high);
+}
+vec2 gainsAt(ivec2 p) {
+    vec4 e = blocksAt(energy, energySize, energyFactor, p);
+    return vec2(side(e.x, e.y, texelFetch(bright, p, 0).r), side(e.z, e.w, texelFetch(dark, p, 0).r));
+}
+"""
+
+    /**
+     * D58: the phone's photo (full size, sRGB) placed on our full-size grid as its L* – each of our pixels' place in the photo from the placement's field
+     * (D54: the photo's coordinates on a coarse grid, bilinear between its centers, the edges held) or its scale and shift, the photo sampled there by
+     * OpenCV's cubic (a = −0.75, the edges held, each channel within 0..1) – [samples] × [samples] samples over the pixel's area where the photo is
+     * denser than ours, their mean – then L* of that color.
+     */
+    const val D58_PHONE_LIGHTNESS = HEAD + GRID + """
+layout(binding = 0) uniform sampler2D photo;
+layout(binding = 1) uniform sampler2D field;
+layout(r32f, binding = 0) writeonly uniform highp image2D dst;
+uniform ivec2 size;
+uniform ivec2 photoSize;
+uniform int useField;
+uniform ivec2 fieldSize;
+uniform float fieldFactor;
+uniform float scale;
+uniform vec2 offset;
+uniform vec2 photoScale;
+uniform int samples;
+float cubicNear(float d) { return ((-0.75 + 2.0) * d - (-0.75 + 3.0)) * d * d + 1.0; }
+float cubicFar(float d) { return ((-0.75 * d + 3.75) * d - 6.0) * d + 3.0; }
+vec2 fieldAt(vec2 our) {
+    vec2 c = clamp(our / fieldFactor - 0.5, vec2(0.0), vec2(fieldSize - 1));
+    ivec2 i0 = ivec2(fieldSize.x > 1 ? min(int(floor(c.x)), fieldSize.x - 2) : 0, fieldSize.y > 1 ? min(int(floor(c.y)), fieldSize.y - 2) : 0);
+    vec2 f = c - vec2(i0);
+    ivec2 i1 = min(i0 + 1, fieldSize - 1);
+    vec2 top = mix(texelFetch(field, ivec2(i0.x, i0.y), 0).rg, texelFetch(field, ivec2(i1.x, i0.y), 0).rg, f.x);
+    vec2 bottom = mix(texelFetch(field, ivec2(i0.x, i1.y), 0).rg, texelFetch(field, ivec2(i1.x, i1.y), 0).rg, f.x);
+    return mix(top, bottom, f.y);
+}
+vec3 cubicAt(vec2 our) {
+    // The photo's full-size coordinates from its corner (as the placement counts them), in the decoded photo's pixels, then from its pixels' centers
+    vec2 at = (useField == 1 ? fieldAt(our) : our * scale + offset) * photoScale - 0.5;
+    ivec2 i0 = ivec2(floor(at));
+    vec2 t = at - vec2(i0);
+    vec4 wx = vec4(cubicFar(t.x + 1.0), cubicNear(t.x), cubicNear(1.0 - t.x), 0.0);
+    wx.w = 1.0 - wx.x - wx.y - wx.z;
+    vec4 wy = vec4(cubicFar(t.y + 1.0), cubicNear(t.y), cubicNear(1.0 - t.y), 0.0);
+    wy.w = 1.0 - wy.x - wy.y - wy.z;
+    vec3 c = vec3(0.0);
+    for (int j = 0; j < 4; j++) {
+        int yy = clamp(i0.y - 1 + j, 0, photoSize.y - 1);
+        vec3 row = vec3(0.0);
+        for (int i = 0; i < 4; i++) row += wx[i] * texelFetch(photo, ivec2(clamp(i0.x - 1 + i, 0, photoSize.x - 1), yy), 0).rgb;
+        c += wy[j] * row;
+    }
+    return clamp(c, 0.0, 1.0);
+}
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= size.x || p.y >= size.y) return;
+    vec3 c = vec3(0.0);
+    for (int b = 0; b < samples; b++) {
+        for (int a = 0; a < samples; a++) c += cubicAt(vec2(p) + (vec2(float(a), float(b)) + 0.5) / float(samples));
+    }
+    c /= float(samples * samples);
+    float y = max(dot(vec3(linearFromSrgb(c.r), linearFromSrgb(c.g), linearFromSrgb(c.b)), LUMA), 0.0);
+    float fl = y > 0.008856 ? pow(y, 1.0 / 3.0) : 7.787 * y + 16.0 / 116.0;
+    imageStore(dst, p, vec4(116.0 * fl - 16.0));
+}
+"""
+
+    /**
+     * D58: an octave of ours and of the phone's (each level minus its coarser one up-sampled) split into its bright and dark side, squared, each
+     * [factor] × [factor] block's mean (the last blocks over the pixels they have): (phone bright², ours bright², phone dark², ours dark²).
+     */
+    const val D58_ENERGY = HEAD + GRID + UP + """
+layout(binding = 0) uniform sampler2D level;
+layout(binding = 1) uniform sampler2D coarser;
+layout(binding = 2) uniform sampler2D phoneLevel;
+layout(binding = 3) uniform sampler2D phoneCoarser;
+layout(rgba32f, binding = 0) writeonly uniform highp image2D dst;
+uniform ivec2 size;
+uniform ivec2 coarserSize;
+uniform ivec2 outSize;
+uniform int factor;
+void main() {
+    ivec2 b = ivec2(gl_GlobalInvocationID.xy);
+    if (b.x >= outSize.x || b.y >= outSize.y) return;
+    ivec2 from = b * factor;
+    ivec2 to = min(from + factor, size);
+    vec4 sum = vec4(0.0);
+    for (int y = from.y; y < to.y; y++) {
+        for (int x = from.x; x < to.x; x++) {
+            ivec2 p = ivec2(x, y);
+            float o = texelFetch(level, p, 0).r - up(coarser, p, coarserSize).r;
+            float f = texelFetch(phoneLevel, p, 0).r - up(phoneCoarser, p, coarserSize).r;
+            float fb = max(f, 0.0), ob = max(o, 0.0), fd = max(-f, 0.0), od = max(-o, 0.0);
+            sum += vec4(fb * fb, ob * ob, fd * fd, od * od);
+        }
+    }
+    ivec2 n = to - from;
+    imageStore(dst, b, sum / float(n.x * n.y));
+}
+"""
+
+    /** D58: our octave's one side ([direction] 1 bright, −1 dark), squared – its amplitude's blur follows. */
+    const val D58_SIDE_SQUARE = HEAD + GRID + UP + """
+layout(binding = 0) uniform sampler2D level;
+layout(binding = 1) uniform sampler2D coarser;
+layout(r32f, binding = 0) writeonly uniform highp image2D dst;
+uniform ivec2 size;
+uniform ivec2 coarserSize;
+uniform float direction;
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= size.x || p.y >= size.y) return;
+    float side = max(direction * (texelFetch(level, p, 0).r - up(coarser, p, coarserSize).r), 0.0);
+    imageStore(dst, p, vec4(side * side));
+}
+"""
+
+    /** D58: each [factor] × [factor] block's mean gains (bright, dark; the last blocks over the pixels they have) – for the octave's medians. */
+    const val D58_GAIN_BLOCKS = HEAD + GRID + D58_GAINS + """
+layout(rgba32f, binding = 0) writeonly uniform highp image2D dst;
+uniform ivec2 size;
+uniform ivec2 outSize;
+uniform int factor;
+void main() {
+    ivec2 b = ivec2(gl_GlobalInvocationID.xy);
+    if (b.x >= outSize.x || b.y >= outSize.y) return;
+    ivec2 from = b * factor;
+    ivec2 to = min(from + factor, size);
+    vec2 sum = vec2(0.0);
+    for (int y = from.y; y < to.y; y++) for (int x = from.x; x < to.x; x++) sum += gainsAt(ivec2(x, y));
+    ivec2 n = to - from;
+    imageStore(dst, b, vec4(sum / float(n.x * n.y), 0.0, 0.0));
+}
+"""
+
+    /** D58: where ours and the phone's photo differ at a coarse scale (both blurred): 1 over [limit] L* apart (a person who moved, another moment). */
+    const val D58_MOVED = HEAD + GRID + """
+layout(binding = 0) uniform sampler2D ours;
+layout(binding = 1) uniform sampler2D phone;
+layout(r32f, binding = 0) writeonly uniform highp image2D dst;
+uniform ivec2 size;
+uniform float limit;
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= size.x || p.y >= size.y) return;
+    imageStore(dst, p, vec4(abs(texelFetch(ours, p, 0).r - texelFetch(phone, p, 0).r) > limit ? 1.0 : 0.0));
+}
+"""
+
+    /**
+     * D58: one step of collapsing our lightness' pyramid with the phone's detail – the coarser result up-sampled plus this octave's bright side times
+     * its gain and its dark side times its own; where the two pictures differ (the moved map, twice its blur within 0..1, stretched as OpenCV's linear
+     * resize) the octave's [medians] instead.
+     */
+    const val D58_COLLAPSE = HEAD + GRID + UP + D58_GAINS + """
+layout(binding = 3) uniform sampler2D level;
+layout(binding = 4) uniform sampler2D coarser;
+layout(binding = 5) uniform sampler2D collapsed;
+layout(binding = 6) uniform sampler2D moved;
+layout(r32f, binding = 0) writeonly uniform highp image2D dst;
+uniform ivec2 size;
+uniform ivec2 coarserSize;
+uniform ivec2 movedSize;
+uniform vec2 medians;
+float movedAt(ivec2 p) {
+    vec2 at = (vec2(p) + 0.5) * vec2(movedSize) / vec2(size) - 0.5;
+    vec2 base = floor(at);
+    vec2 f = at - base;
+    ivec2 i0 = ivec2(base);
+    ivec2 a = clamp(i0, ivec2(0), movedSize - 1);
+    ivec2 b = clamp(i0 + 1, ivec2(0), movedSize - 1);
+    if (at.x < 0.0) f.x = 0.0;
+    if (at.y < 0.0) f.y = 0.0;
+    if (i0.x >= movedSize.x - 1) f.x = 0.0;
+    if (i0.y >= movedSize.y - 1) f.y = 0.0;
+    float m00 = clamp(2.0 * texelFetch(moved, ivec2(a.x, a.y), 0).r, 0.0, 1.0);
+    float m10 = clamp(2.0 * texelFetch(moved, ivec2(b.x, a.y), 0).r, 0.0, 1.0);
+    float m01 = clamp(2.0 * texelFetch(moved, ivec2(a.x, b.y), 0).r, 0.0, 1.0);
+    float m11 = clamp(2.0 * texelFetch(moved, ivec2(b.x, b.y), 0).r, 0.0, 1.0);
+    return mix(mix(m00, m10, f.x), mix(m01, m11, f.x), f.y);
+}
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= size.x || p.y >= size.y) return;
+    float band = texelFetch(level, p, 0).r - up(coarser, p, coarserSize).r;
+    vec2 g = mix(gainsAt(p), medians, movedAt(p));
+    float detail = band > 0.0 ? g.x * band : g.y * band;
+    imageStore(dst, p, vec4(up(collapsed, p, coarserSize).r + detail));
 }
 """
 

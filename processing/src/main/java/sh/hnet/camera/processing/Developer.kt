@@ -1,5 +1,6 @@
 package sh.hnet.camera.processing
 
+import android.graphics.Bitmap
 import android.opengl.GLES30
 import java.io.File
 import java.nio.ByteBuffer
@@ -37,6 +38,13 @@ class Developed(
 
     /** The phone's own photo gave the tones, the colors and the detail (D45); false when there was none or it couldn't be matched to ours. */
     var guided: Boolean = false
+        internal set
+
+    /**
+     * D61 A: the phone photo's frame on the picture (x0, y0, x1, y1, x1 and y1 past the last pixel) when it guided it – the photo is cut to it, as
+     * outside it nothing of the phone's matched ours; null: the whole picture.
+     */
+    var frame: IntArray? = null
         internal set
 
     /** Our own development before the phone's colors (8 bits, as [rgba]), when it was asked for (the diagnostics' comparison). */
@@ -401,11 +409,7 @@ private class Pass(
 ) {
     private val times = LinkedHashMap<String, Double>()
 
-    /** How long the photo's side of the detail's fit took on its own thread (D49; put in the stats once awaited). */
-    @Volatile
-    private var detailPhotoMs = 0.0
-
-    /** The phone's photo whose side of the fits runs on other threads ([startDetailPhoto]). */
+    /** The phone's photo whose color grid's side is prepared on another thread ([startGridPhoto]). */
     private var started: Phone? = null
 
     private var beforeDetail: ByteBuffer? = null
@@ -439,9 +443,7 @@ private class Pass(
         } catch (e: Throwable) {
             // The photo's side prepared on other threads isn't waited for any more: its results not held (the fallback's pass may follow at once)
             started?.let {
-                it.detailPhoto?.cancel(false)
                 it.gridPhoto?.cancel(false)
-                it.detailPhoto = null
                 it.gridPhoto = null
             }
             throw e
@@ -500,7 +502,7 @@ private class Pass(
         }
         // The phone's curve can be done without too: when it fails, our own tone mapping and nothing else of the phone's
         val phoneTones = phone?.let { p -> timed("curveMs") { extra { phoneCurve(rgb, short, p.curve) } } }
-        val tonedBy = phone?.takeIf { phoneTones != null }?.also { startDetailPhoto(it, rgb.width, rgb.height) }
+        val tonedBy = phone?.takeIf { phoneTones != null }?.also { startGridPhoto(it, rgb.width, rgb.height) }
         val curve = phoneTones ?: run {
             val fused = timed("fusionMs") { fuse(rgb, short, ratio) }
             timed("curveMs") { fused.use { curve(it, blackPercentile) } }
@@ -529,6 +531,7 @@ private class Pass(
         stats["gpuPeakMB"] = peakBytes / 1e6
         return Developed(cw, ch, bytes, gainMap, stats, times, report, profile).also {
             it.guided = tonedBy != null
+            it.frame = tonedBy?.frame
             it.unguided = unguided
             it.beforeDetail = beforeDetail
         }
@@ -719,8 +722,8 @@ private class Pass(
         /** The color fit, once made: its fade toward the photo's frame edge weighs the color grid too. */
         var colorFit: Guided.Fit? = null
 
-        /** The photo's side of the detail's fit, prepared on another thread while the GPU tones and finishes ours (D49), once its tones took. */
-        var detailPhoto: CompletableFuture<Guided.DetailPhoto>? = null
+        /** D61: the photo's frame on ours (x0, y0, x1, y1), what the photo is cut to; null when it couldn't be found (the whole picture stays). */
+        val frame: IntArray? = placement.frame()
 
         /** The photo sampled on the color grid's quarter-size grid, also prepared on another thread meanwhile. */
         var gridPhoto: CompletableFuture<Guided.Sampled>? = null
@@ -765,17 +768,9 @@ private class Pass(
         return Phone(placement, sampled, curve, gain)
     }
 
-    /**
-     * D49: the photo's L* on the detail's half-size grid ([width] × [height] of the picture halved, as [downMean] makes our copy) and its octaves'
-     * amplitudes don't depend on our picture – prepared on another thread while the GPU tones and finishes it.
-     */
-    private fun startDetailPhoto(phone: Phone, width: Int, height: Int) {
+    /** D49: the photo on the color grid's quarter-size grid doesn't depend on our picture – prepared on another thread while the GPU tones and finishes it. */
+    private fun startGridPhoto(phone: Phone, width: Int, height: Int) {
         started = phone
-        val fit = 1 shl Guided.FIT_SHIFT
-        phone.detailPhoto = CompletableFuture.supplyAsync {
-            val start = System.nanoTime()
-            Guided.detailPhoto(phone.placement.lightness(width / fit, height / fit)).also { detailPhotoMs = (System.nanoTime() - start) / 1e6 }
-        }
         phone.gridPhoto = CompletableFuture.supplyAsync { phone.placement.sample(width / 4, height / 4) }
     }
 
@@ -908,7 +903,11 @@ private class Pass(
         val gridded = extra { colorGrid(tabled, phone) }
         val colored = gridded?.also { tabled.close() } ?: tabled
         if (keepUnguided) beforeDetail = runCatching { toBytes(colored) }.getOrNull()
-        val detailed = extra { detail(colored, phone) } ?: return colored
+        // Without the photo at full size (its decoding failed) or its frame on ours the picture keeps its own detail: outside the photo the phone's
+        // energy is none, and its gain there would halve ours (the frame cuts that part off)
+        val full = phone.placement.full ?: return colored.also { stats["detailNoPhoto"] = 1.0 }
+        if (phone.frame == null) return colored.also { stats["detailNoFrame"] = 1.0 }
+        val detailed = extra { detail(colored, phone, full) } ?: return colored
         colored.close()
         return detailed
     }
@@ -1026,80 +1025,126 @@ private class Pass(
     }
 
     /**
-     * The phone's detail on our picture: the tables fitted on half-size copies ([Guided.fitDetail]); our lightness (L*) as a Laplacian pyramid of
-     * [Guided.LEVELS] octaves, each times its gain by the place's lightness and the octave's local amplitude, collapsed; the color follows the
-     * luminance's change.
+     * D58: the phone's detail matched place by place ([LocalDetail]) – the photo at full size uploaded, placed on our grid as its L*
+     * ([Shaders.D58_PHONE_LIGHTNESS]); both lightnesses as Laplacian pyramids; where the two differ at a coarse scale; then octave by octave from the
+     * coarsest the energies' blocks, our sides' amplitudes, the gains' medians inside the photo's frame (read back) and the collapse; the colors follow
+     * the luminance's change ([Shaders.DETAIL_FINISH]). [full]: the photo at its full size.
      */
-    private fun detail(display: Texture, phone: Phone): Texture {
+    private fun detail(display: Texture, phone: Phone, full: Bitmap): Texture {
         val w = display.width
         val h = display.height
-        mark("guide: detail fit")
-        // Our half-size copy's L* (as the prototype: the colors averaged, then L*), read back as one value a pixel
-        val copy = downMean(display, 1 shl Guided.FIT_SHIFT, luminance = false)
-        val cw = copy.width
-        val ch = copy.height
-        val ours = gpu.texture(cw, ch, GLES30.GL_R32F).use { l ->
-            copy.use { gpu.run(Shaders.DETAIL_LIGHTNESS, cw, ch, samplers = listOf(it), images = listOf(l)) { ints("size", cw, ch) } }
-            gpu.read(l, 1)
-        }
-        val levels = ArrayList<Texture>()
-        val amplitudes = arrayOfNulls<Texture>(Guided.LEVELS)
+        val placement = phone.placement
+        mark("guide: detail photo")
+        val ours = ArrayList<Texture>()
+        val theirs = ArrayList<Texture>()
+        val held = ArrayList<Texture>()
         var collapsed: Texture? = null
         try {
-            // D49: the pyramid and each octave's squared amplitude queued on the GPU first – they don't need the tables, and run while the CPU fits them
-            levels += gpu.texture(w, h, GLES30.GL_R32F).also { gpu.run(Shaders.DETAIL_LIGHTNESS, w, h, samplers = listOf(display), images = listOf(it)) { ints("size", w, h) } }
-            for (l in 1..Guided.LEVELS) levels += pyrDown(levels[l - 1], GLES30.GL_R32F)
-            for (j in Guided.LEVELS - 1 downTo 0) {
-                val level = levels[j]
-                val coarser = levels[j + 1]
-                val square = gpu.texture(level.width, level.height, GLES30.GL_R32F)
-                gpu.run(Shaders.DETAIL_SQUARE, level.width, level.height, samplers = listOf(level, coarser), images = listOf(square)) {
-                    ints("size", level.width, level.height)
-                    ints("coarserSize", coarser.width, coarser.height)
-                }
-                amplitudes[j] = square.use { gauss(it, Guided.AMPLITUDE_SIGMA) }
-            }
-            gpu.flush()
-            // D49: how long the photo's side kept us waiting and how long our side took (CPU only; the GPU works meanwhile)
-            val waitStart = System.nanoTime()
-            val detailPhoto = try {
-                checkNotNull(phone.detailPhoto) { "detail not started" }.get()
-            } catch (e: ExecutionException) {
-                throw e.cause ?: e
-            }
-            val fitStart = System.nanoTime()
-            stats["detailWaitMs"] = (fitStart - waitStart) / 1e6
-            stats["detailPhotoMs"] = detailPhotoMs
-            val tables = Guided.fitDetail(ours, detailPhoto)
-            // The photo's amplitudes not held for the rest of the development (about 20 MB of the Java heap)
-            phone.detailPhoto = null
-            stats["detailFitMs"] = (System.nanoTime() - fitStart) / 1e6
-            val cells = Guided.L_CENTERS.size * Guided.A_CENTERS.size
-            // Each octave's mean gain and the smallest (below 1: less detail than ours), for the report
-            for (j in 0 until Guided.LEVELS) stats["detailGain$j"] = tables.copyOfRange(j * cells, (j + 1) * cells).average()
-            stats["detailMin"] = tables.min().toDouble()
-            mark("guide: detail")
-            val base = levels[Guided.LEVELS - 1]
-            for (j in Guided.LEVELS - 1 downTo 0) {
-                val level = levels[j]
-                val coarser = levels[j + 1]
-                val next = gpu.texture(level.width, level.height, GLES30.GL_R32F)
-                amplitudes[j]!!.use { s ->
-                    gpu.run(Shaders.DETAIL_COLLAPSE, level.width, level.height, samplers = listOf(level, coarser, collapsed ?: coarser, s, base), images = listOf(next)) {
-                        ints("size", level.width, level.height)
-                        ints("coarserSize", coarser.width, coarser.height)
-                        ints("baseSize", base.width, base.height)
-                        floats("table", tables.copyOfRange(j * cells, (j + 1) * cells))
-                        floats("lightAt", Guided.L_CENTERS)
-                        floats("amplitudeAt", Guided.A_CENTERS)
+            theirs += gpu.texture(w, h, GLES30.GL_R32F).also { out ->
+                gpu.texture(full.width, full.height, GLES30.GL_RGBA8).use { photo ->
+                    gpu.upload(photo, full)
+                    val field = placement.field
+                    fieldTexture(field).use { f ->
+                        gpu.run(Shaders.D58_PHONE_LIGHTNESS, w, h, samplers = listOf(photo, f), images = listOf(out)) {
+                            ints("size", w, h)
+                            ints("photoSize", full.width, full.height)
+                            int("useField", if (field != null) 1 else 0)
+                            ints("fieldSize", field?.width ?: 1, field?.height ?: 1)
+                            float("fieldFactor", (field?.factor ?: 1).toFloat())
+                            float("scale", placement.scale.toFloat())
+                            vec("offset", placement.offsetX.toFloat(), placement.offsetY.toFloat())
+                            // The decoded photo's pixels per the placement's full-size ones (1 unless the decoder rounded a size)
+                            vec("photoScale", full.width.toFloat() / placement.photoWidth, full.height.toFloat() / placement.photoHeight)
+                            // Between the lenses' stops the photo is denser than ours (1.7 of its pixels per ours at 1.5×): k × k samples a pixel, no aliasing
+                            int("samples", LocalDetail.samples(placement.scale * full.width / placement.photoWidth))
+                        }
                     }
                 }
-                amplitudes[j] = null
+            }
+            mark("guide: detail")
+            ours += gpu.texture(w, h, GLES30.GL_R32F).also { gpu.run(Shaders.DETAIL_LIGHTNESS, w, h, samplers = listOf(display), images = listOf(it)) { ints("size", w, h) } }
+            for (l in 1..LocalDetail.LEVELS) {
+                ours += pyrDown(ours[l - 1], GLES30.GL_R32F)
+                theirs += pyrDown(theirs[l - 1], GLES30.GL_R32F)
+            }
+            // Where the two differ at a coarse scale (people who moved between the photo and the series): the octaves' medians there
+            val q = ours[LocalDetail.MOVED_LEVEL]
+            val moved = gauss(q, LocalDetail.MOVED_SIGMA).use { o ->
+                gauss(theirs[LocalDetail.MOVED_LEVEL], LocalDetail.MOVED_SIGMA).use { t ->
+                    gpu.texture(q.width, q.height, GLES30.GL_R32F).use { m ->
+                        gpu.run(Shaders.D58_MOVED, q.width, q.height, samplers = listOf(o, t), images = listOf(m)) {
+                            ints("size", q.width, q.height)
+                            float("limit", LocalDetail.MOVED_L)
+                        }
+                        gauss(m, LocalDetail.MOVED_SPREAD)
+                    }
+                }
+            }
+            held += moved
+            for (j in LocalDetail.LEVELS - 1 downTo 0) {
+                val level = ours[j]
+                val coarser = ours[j + 1]
+                val lw = level.width
+                val lh = level.height
+                // The energies' blocks, blurred
+                val ew = (lw + LocalDetail.ENERGY_BLOCK - 1) / LocalDetail.ENERGY_BLOCK
+                val eh = (lh + LocalDetail.ENERGY_BLOCK - 1) / LocalDetail.ENERGY_BLOCK
+                val energy = gpu.texture(ew, eh, GLES30.GL_RGBA32F).use { e ->
+                    gpu.run(Shaders.D58_ENERGY, ew, eh, samplers = listOf(level, coarser, theirs[j], theirs[j + 1]), images = listOf(e)) {
+                        ints("size", lw, lh)
+                        ints("coarserSize", coarser.width, coarser.height)
+                        ints("outSize", ew, eh)
+                        int("factor", LocalDetail.ENERGY_BLOCK)
+                    }
+                    gauss(e, LocalDetail.ENERGY_SIGMA, GLES30.GL_RGBA32F)
+                }
+                // The photo's levels this octave needed aren't needed any more (the next one takes the level above)
+                theirs[j + 1].close()
+                if (j == 0) theirs[0].close()
+                val sides = listOf(1f, -1f).map { direction ->
+                    gpu.texture(lw, lh, GLES30.GL_R32F).use { square ->
+                        gpu.run(Shaders.D58_SIDE_SQUARE, lw, lh, samplers = listOf(level, coarser), images = listOf(square)) {
+                            ints("size", lw, lh)
+                            ints("coarserSize", coarser.width, coarser.height)
+                            float("direction", direction)
+                        }
+                        gauss(square, LocalDetail.AMPLITUDE_SIGMA)
+                    }
+                }
+                val next = try {
+                    // The gains' medians over the photo's frame, for where the pictures differ
+                    val bw = (lw + LocalDetail.MEDIAN_BLOCK - 1) / LocalDetail.MEDIAN_BLOCK
+                    val bh = (lh + LocalDetail.MEDIAN_BLOCK - 1) / LocalDetail.MEDIAN_BLOCK
+                    val blocks = gpu.texture(bw, bh, GLES30.GL_RGBA32F).use { b ->
+                        gpu.run(Shaders.D58_GAIN_BLOCKS, bw, bh, samplers = listOf(energy, sides[0], sides[1]), images = listOf(b)) {
+                            gains(ew, eh)
+                            ints("size", lw, lh)
+                            ints("outSize", bw, bh)
+                            int("factor", LocalDetail.MEDIAN_BLOCK)
+                        }
+                        gpu.read(b, 2)
+                    }
+                    val medians = FloatArray(2) { LocalDetail.median(blocks, bw, bh, 2, it, 1 shl j, phone.frame) }
+                    stats["detailMedian$j+"] = medians[0].toDouble()
+                    stats["detailMedian$j-"] = medians[1].toDouble()
+                    gpu.texture(lw, lh, GLES30.GL_R32F).also { out ->
+                        gpu.run(Shaders.D58_COLLAPSE, lw, lh, samplers = listOf(energy, sides[0], sides[1], level, coarser, collapsed ?: coarser, moved), images = listOf(out)) {
+                            gains(ew, eh)
+                            ints("size", lw, lh)
+                            ints("coarserSize", coarser.width, coarser.height)
+                            ints("movedSize", moved.width, moved.height)
+                            vec("medians", medians[0], medians[1])
+                        }
+                    }
+                } finally {
+                    energy.close()
+                    sides.forEach { it.close() }
+                }
                 collapsed?.close()
                 collapsed = next
+                coarser.close()
             }
-            levels.forEach { it.close() }
-            levels.clear()
+            ours[0].close()
             val out = gpu.texture(w, h, GLES30.GL_RGBA32F)
             gpu.run(Shaders.DETAIL_FINISH, w, h, samplers = listOf(display, collapsed!!), images = listOf(out)) {
                 ints("size", w, h)
@@ -1107,10 +1152,38 @@ private class Pass(
             }
             return out
         } finally {
-            levels.forEach { it.close() }
-            amplitudes.forEach { it?.close() }
+            // Closing twice does nothing: whatever is left after a failure goes
+            ours.forEach { it.close() }
+            theirs.forEach { it.close() }
+            held.forEach { it.close() }
             collapsed?.close()
         }
+    }
+
+    /** D58: the gains' uniforms ([Shaders.D58_COLLAPSE], [Shaders.D58_GAIN_BLOCKS]); [ew] × [eh] the energies' blocks. */
+    private fun Uniforms.gains(ew: Int, eh: Int) {
+        ints("energySize", ew, eh)
+        int("energyFactor", LocalDetail.ENERGY_BLOCK)
+        float("low", LocalDetail.LOW)
+        float("high", LocalDetail.HIGH)
+        float("energyFloor", LocalDetail.ENERGY_FLOOR)
+        float("capLow", LocalDetail.CAP_LOW)
+        float("capFrom", LocalDetail.CAP_FROM)
+        float("capFull", LocalDetail.CAP_FULL)
+    }
+
+    /** D54's field (the photo's full-size X and Y on a coarse grid over ours) as a texture of two channels; a texel of nothing without one. */
+    private fun fieldTexture(field: PhonePlace.Field?): Texture {
+        val fw = field?.width ?: 1
+        val fh = field?.height ?: 1
+        val t = gpu.texture(fw, fh, GLES30.GL_RG32F)
+        val data = ByteBuffer.allocateDirect(fw * fh * 8).order(ByteOrder.nativeOrder()).asFloatBuffer()
+        for (i in 0 until fw * fh) {
+            data.put(field?.x?.get(i) ?: 0f)
+            data.put(field?.y?.get(i) ?: 0f)
+        }
+        gpu.upload(t, GLES30.GL_RG, GLES30.GL_FLOAT, data.position(0))
+        return t
     }
 
     /**

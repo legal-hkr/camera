@@ -1,11 +1,13 @@
 package sh.hnet.camera.processing
 
+import android.graphics.Bitmap
 import android.opengl.EGL14
 import android.opengl.EGLConfig
 import android.opengl.EGLExt
 import android.opengl.GLES20
 import android.opengl.GLES30
 import android.opengl.GLES31
+import android.opengl.GLUtils
 import java.io.File
 import java.nio.Buffer
 import java.nio.ByteBuffer
@@ -127,8 +129,16 @@ internal class Gpu(share: Gpu? = null, private val cache: File? = null) : AutoCl
     private fun bytesPerPixel(format: Int) = when (format) {
         GLES30.GL_R16UI -> 2
         GLES30.GL_R32F, GLES30.GL_R32UI, GLES30.GL_RGBA8 -> 4
-        GLES30.GL_RGBA16F -> 8
+        GLES30.GL_RGBA16F, GLES30.GL_RG32F -> 8
         else -> 16
+    }
+
+    /** Fills an RGBA8 texture of the bitmap's size from an ARGB_8888 bitmap (its bytes as they are: R, G, B, A). */
+    fun upload(texture: Texture, bitmap: Bitmap) {
+        require(bitmap.config == Bitmap.Config.ARGB_8888 && bitmap.width == texture.width && bitmap.height == texture.height) { "bitmap doesn't fit the texture" }
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texture.id)
+        GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 4)
+        GLUtils.texSubImage2D(GLES20.GL_TEXTURE_2D, 0, 0, 0, bitmap)
     }
 
     /** Fills a texture from client memory ([format]/[type] as glTexSubImage2D takes them; rows tightly packed). */
@@ -406,8 +416,8 @@ internal class Gpu(share: Gpu? = null, private val cache: File? = null) : AutoCl
         /** Days a stored program's binary is kept without being loaded. */
         const val CACHE_DAYS = 30
 
-        /** Texture and image units the programs bind (at most five samplers – RCD's last step, D39's mapping – and three images, the chroma steps). */
-        const val SAMPLER_UNITS = 5
+        /** Texture and image units the programs bind (at most seven samplers – D58's collapse – and three images, the chroma steps). */
+        const val SAMPLER_UNITS = 7
         const val IMAGE_UNITS = 3
 
         /** The largest work group the programs use. */

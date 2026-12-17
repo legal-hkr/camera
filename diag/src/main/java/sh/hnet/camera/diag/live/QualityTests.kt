@@ -793,7 +793,9 @@ class QualityTests(context: Context, private val preview: PreviewHost) {
                         // A second series at half the time (D41 A, 28 Nov 2026): whether shorter, less shaken frames let the merge average at sharp edges
                         // (text on a screen kept a single frame's noise around it); only the first series goes to the GPU
                         // A third: 4 frames of up to 4× the time at as much less ISO (D42): what a still phone gains from fewer, longer frames
-                        rawBursts(device, thread, surface, lens, 1f, 8, listOf(0, -1), folder, "z1.0", longFrames = 4) { index, image, result ->
+                        // Shorter series of 3 frames each (the app's since D59): how much of the colored lights' color comes back at −1, −2 and −3 EV (D60,
+                        // 17 Dec 2026: Christmas lights saturated in every channel at the metered exposure and at −1 EV)
+                        rawBursts(device, thread, surface, lens, 1f, 8, listOf(0, -1, -2, -3), folder, "z1.0", longFrames = 4, otherFrames = 3) { index, image, result ->
                             if (index == 1) metadata = camera2Metadata(lens.chars, result)
                             val orientation = exifOrientation(lens.chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0)
                             val meta = FrameMeta.from(lens.chars, result, image.width, image.height, orientation)
@@ -833,6 +835,8 @@ class QualityTests(context: Context, private val preview: PreviewHost) {
                 // Out of memory is an Error, which probe would let through and close the app with
                 processSteps.edit(commit = true) { clear() }
                 buildJsonObject { put("error", "${e.javaClass.simpleName}: ${e.message}") }
+            } finally {
+                guide?.full?.recycle()
             }
             val result = buildJsonObject {
                 captured.forEach { (k, v) -> put(k, v) }
@@ -863,14 +867,24 @@ class QualityTests(context: Context, private val preview: PreviewHost) {
         val turned = exif == ExifInterface.ORIENTATION_NORMAL || exif == ExifInterface.ORIENTATION_UNDEFINED
         // D46: the photo's gain map, turned as the photo is about to be (read before: the decoded bitmap goes once turned)
         val gain = decoded.gainmap?.let { runCatching { GuideGain.from(it, quarterTurns = if (turned) sensorOrientation / 90 else 0) }.getOrNull() }
-        val bitmap = if (turned && sensorOrientation % 360 != 0) {
-            Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, Matrix().apply { postRotate(-sensorOrientation.toFloat()) }, false).also { if (it !== decoded) decoded.recycle() }
+        fun lying(picture: Bitmap) = if (turned && sensorOrientation % 360 != 0) {
+            Bitmap.createBitmap(picture, 0, 0, picture.width, picture.height, Matrix().apply { postRotate(-sensorOrientation.toFloat()) }, false).also { if (it !== picture) picture.recycle() }
         } else {
-            decoded
+            picture
         }
+        val bitmap = lying(decoded)
+        // D58: the photo at full size too, for the detail matched place by place (as the app decodes it)
+        val full = runCatching {
+            BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size, BitmapFactory.Options().apply { inPreferredColorSpace = ColorSpace.get(ColorSpace.Named.SRGB) })?.let { lying(it) }
+        }.getOrNull()?.let { if (it.config == Bitmap.Config.ARGB_8888) it else null.also { _ -> it.recycle() } }
         // The bytes as decoded, in sRGB (the camera's photo is Display P3: read as sRGB its colors lost saturation)
         val bytes = ByteBuffer.allocate(bitmap.byteCount).also { bitmap.copyPixelsToBuffer(it) }.array()
-        GuideImage.fromRgba(bytes, bitmap.width, bitmap.height, subsample = 2, gain = gain).also { bitmap.recycle() }
+        try {
+            GuideImage.fromRgba(bytes, bitmap.width, bitmap.height, subsample = 2, gain = gain, full = full).also { bitmap.recycle() }
+        } catch (e: Throwable) {
+            full?.recycle()
+            throw e
+        }
     }.getOrNull()
 
     /** Why a RAW frame can't be described for the development (what [FrameMeta.from] needs): the size, the color filter, the neutral point. */
@@ -909,6 +923,8 @@ class QualityTests(context: Context, private val preview: PreviewHost) {
             put("frames", frames)
             put("fallback", developed.fallback)
             put("guide", if (guide == null) "no camera photo" else if (developed.guided) "guided" else "not matched")
+            // D61: the phone photo's frame the app cuts its photo to (x0, y0, x1, y1 as the sensor lies; the PNGs keep the whole picture)
+            developed.frame?.let { f -> put("frame", buildJsonArray { f.forEach { add(it) } }) }
             put("merged", merged)
             put("meta", metaJson(meta))
             metadata?.let { put("camera2", it) }
@@ -1077,6 +1093,8 @@ class QualityTests(context: Context, private val preview: PreviewHost) {
         device: CameraDevice, thread: CameraThread, surface: Surface, lens: Lens, zoom: Float, frames: Int, evs: List<Int>, folder: String, tag: String,
         /** Frames of a further series at up to 4× the time and as much less ISO (the same brightness), 0 for none (D42). */
         longFrames: Int = 0,
+        /** Frames of each series after the first (the shorter ones), as many as the first's when not given. */
+        otherFrames: Int = frames,
         keep: ((Int, Image, CaptureResult) -> Unit)? = null,
     ): JsonObject {
         val size = largest(lens.chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP), ImageFormat.RAW_SENSOR) ?: return buildJsonObject { put("skipped", "no RAW_SENSOR") }
@@ -1104,7 +1122,8 @@ class QualityTests(context: Context, private val preview: PreviewHost) {
                     })
                     for (ev in evs) {
                         val time = (exposure * 2.0.pow(ev)).toLong()
-                        put("ev$ev", probe { burst(device, session, thread, surface, queue, lens, zoom, frames, time, iso, focus, folder, "${tag}_ev$ev", keep.takeIf { ev == evs.first() }) })
+                        val count = if (ev == evs.first()) frames else otherFrames
+                        put("ev$ev", probe { burst(device, session, thread, surface, queue, lens, zoom, count, time, iso, focus, folder, "${tag}_ev$ev", keep.takeIf { ev == evs.first() }) })
                     }
                     if (longFrames > 0) {
                         // Fewer, longer frames at the same brightness (D42, 28 Nov 2026): the ISO down to a quarter where the sensor allows, the time up as much
