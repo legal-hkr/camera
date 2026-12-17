@@ -2669,8 +2669,11 @@ class CameraEngine(context: Context) {
         const val SERIES_BUFFERS = 4
         /** At most this many other lenses tried next to the zoom's one (16 sets). */
         const val MAX_SERIES_LENSES = 4
-        /** Frames of a series (the computer prototype's; LOGIKA §38.1). */
-        const val SERIES_FRAMES = 8
+        /**
+         * Frames of a series (LOGIKA §41.3, D59, 17 Dec 2026: 3 look the same as 8 by day and in the evening through the phone's look, 1 is grainier;
+         * the merge takes about a third of the time).
+         */
+        const val SERIES_FRAMES = 3
         /** How long a series may take beyond its frames' time (the first frame's start, the GPU's copies, results coming late). */
         const val SERIES_SLACK_MS = 3_000L
         /** A series' next frame is waited for this long beyond its exposure; its result this long after the image. */

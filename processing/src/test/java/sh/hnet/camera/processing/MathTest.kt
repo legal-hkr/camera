@@ -90,4 +90,26 @@ class MathTest {
         val d = floatArrayOf(1f, 0f, 0f, 0f, 0f, 0f)
         assertEquals(1.0, LensNormalization.normalize(d, 200f, 150f, 300f, 400, 300, 0, 0)!!, 1e-12)
     }
+
+    /** The detail photo's bicubic sample (17 Dec 2026) against OpenCV's remap (INTER_CUBIC, the edge replicated) on a 6 × 5 picture. */
+    @Test
+    fun bicubicLikeOpenCv() {
+        val rgb = intArrayOf(
+            229, 74, 139, 65, 169, 241, 149, 160, 6, 175, 38, 106, 175, 205, 188, 249, 98, 229, 95, 148, 10, 198, 147, 86, 106, 39, 66, 45, 171, 213,
+            69, 57, 167, 14, 55, 81, 215, 178, 153, 39, 52, 76, 215, 72, 250, 223, 161, 50, 161, 172, 112, 17, 38, 233, 221, 1, 89, 127, 242, 6,
+            60, 6, 143, 25, 94, 210, 249, 33, 166, 204, 12, 189, 124, 57, 33, 149, 199, 30, 72, 119, 202, 209, 3, 220, 147, 136, 122, 82, 133, 77,
+        )
+        val guide = GuideImage(6, 5, ByteArray(rgb.size) { rgb[it].toByte() })
+        val expected = mapOf(
+            (0.0 to 0.0) to intArrayOf(229, 74, 139), (1.25 to 2.5) to intArrayOf(67, 119, 69), (2.40625 to 1.15625) to intArrayOf(88, 91, 143),
+            (4.96875 to 3.5) to intArrayOf(162, 70, 129), (0.5 to 4.0) to intArrayOf(144, 136, 15), (3.0 to 0.75) to intArrayOf(56, 142, 206),
+            // Outside the near edge (replicated) and past white (clamped)
+            (-0.40625 to -0.28125) to intArrayOf(255, 55, 142),
+        )
+        for ((at, want) in expected) {
+            val got = FloatArray(3)
+            Guided.Registration.bicubic(guide, at.first, at.second, got)
+            for (c in 0 until 3) assertEquals("$at channel $c", want[c].toFloat(), got[c] * 255f, 1.01f)
+        }
+    }
 }

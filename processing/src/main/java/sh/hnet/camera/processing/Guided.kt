@@ -251,10 +251,16 @@ internal object Guided {
             return Sampled(w, h, rgb, inside)
         }
 
-        /** As [sample], each cell's mean color as its CIELAB L* (one value a cell: a half-size grid's RGB took 37 MB). */
+        /**
+         * As [sample], each cell's color as its CIELAB L* (one value a cell: a half-size grid's RGB took 37 MB) – the detail's side, so sampled sharp:
+         * bicubic samples, as many a side as the cell's size in the photo's pixels rounded (one on the half-size grid). The prototype moves the whole photo
+         * with a cubic and takes each cell's area; the k × k bilinear samples of [sample] (k rounded up: two a side for a cell of 1.16 pixels) left the
+         * photo's finest fitted octave 27 % weaker, its tables that much lower, and ours as much flatter than the phone's (17 Dec 2026: "milky" bricks,
+         * grass, half-transparent branches).
+         */
         fun lightness(w: Int, h: Int): Sampled {
             val values = FloatArray(w * h)
-            val inside = cells(w, h) { i, mean -> values[i] = lightnessOf(mean[0], mean[1], mean[2]) }
+            val inside = cells(w, h, sharp = true) { i, mean -> values[i] = lightnessOf(mean[0], mean[1], mean[2]) }
             return Sampled(w, h, values, inside)
         }
 
@@ -301,14 +307,17 @@ internal object Guided {
             return Sampled(w, h, values, inside)
         }
 
-        /** Each cell of a [w] × [h] grid inside the photo given its mean RGB ([take]); which cells are inside. */
-        private inline fun cells(w: Int, h: Int, crossinline take: (Int, FloatArray) -> Unit): BooleanArray {
+        /**
+         * Each cell of a [w] × [h] grid inside the photo given its RGB ([take]): the mean of k × k samples over its area – bilinear, k the cell's size
+         * rounded up, or with [sharp] bicubic, k rounded (a single sample at its center for a cell of about a pixel); which cells are inside.
+         */
+        private inline fun cells(w: Int, h: Int, sharp: Boolean = false, crossinline take: (Int, FloatArray) -> Unit): BooleanArray {
             val inside = BooleanArray(w * h)
             val f = guide.subsample.toDouble()
             val stepX = scale * fullWidth / w / f
             val stepY = scale * fullHeight / h / f
-            val kx = kotlin.math.ceil(stepX).toInt().coerceAtLeast(1)
-            val ky = kotlin.math.ceil(stepY).toInt().coerceAtLeast(1)
+            val kx = (if (sharp) kotlin.math.round(stepX) else kotlin.math.ceil(stepX)).toInt().coerceAtLeast(1)
+            val ky = (if (sharp) kotlin.math.round(stepY) else kotlin.math.ceil(stepY)).toInt().coerceAtLeast(1)
             // Each row on its own (the rows spread over the cores)
             Stats.parallel(h) { v ->
                 val sum = FloatArray(3)
@@ -323,7 +332,11 @@ internal object Guided {
                     val i = v * w + u
                     inside[i] = true
                     sum.fill(0f)
-                    for (b in 0 until ky) for (a in 0 until kx) Registration.bilinear(guide, gx + ((a + 0.5) / kx - 0.5) * stepX, gy + ((b + 0.5) / ky - 0.5) * stepY, sum)
+                    for (b in 0 until ky) for (a in 0 until kx) {
+                        val sx = gx + ((a + 0.5) / kx - 0.5) * stepX
+                        val sy = gy + ((b + 0.5) / ky - 0.5) * stepY
+                        if (sharp) Registration.bicubic(guide, sx, sy, sum) else Registration.bilinear(guide, sx, sy, sum)
+                    }
                     for (c in 0 until 3) sum[c] /= kx * ky
                     take(i, sum)
                 }
@@ -1231,7 +1244,7 @@ internal object Guided {
      * Where the phone's photo lies on ours: a scale and a shift (both pictures lie as the sensor does; the phone's frame is a little narrower – 14.6 %
      * at 1× on the Pixel – and shifted by the hand between the two). The scale searched coarse to fine, the shift by phase correlation at each.
      */
-    private object Registration {
+    internal object Registration {
         fun place(ours: FloatArray, w: Int, h: Int, fullWidth: Int, fullHeight: Int, guide: GuideImage, remembered: Double? = null): Placement? {
             val gray = FloatArray(w * h) { luma(ours, it).toFloat() }
             // The search on a quarter of the photo's size, as it was tuned: each of our small pixels covers 8 × 8 of ours, which a finer photo's single
@@ -1287,6 +1300,46 @@ internal object Guided {
                 into[c] += (guide.at(x0, y0, c) * (1 - fx) + guide.at(x1, y0, c) * fx) * (1 - fy) + (guide.at(x0, y1, c) * (1 - fx) + guide.at(x1, y1, c) * fx) * fy
             }
         }
+
+        /**
+         * The photo's RGB at (x, y) by OpenCV's cubic (a = −0.75, the edge held), each channel within 0..1 as the prototype's 8-bit warp saturates,
+         * added to [into].
+         */
+        fun bicubic(guide: GuideImage, x: Double, y: Double, into: FloatArray) {
+            val x0 = floor(x).toInt()
+            val y0 = floor(y).toInt()
+            val tx = (x - x0).toFloat()
+            val ty = (y - y0).toFloat()
+            // OpenCV's weights (a = −0.75) of the four samples around the point, written out: millions of samples, no array each
+            val wx0 = cubicFar(tx + 1)
+            val wx1 = cubicNear(tx)
+            val wx2 = cubicNear(1 - tx)
+            val wx3 = 1 - wx0 - wx1 - wx2
+            val wy0 = cubicFar(ty + 1)
+            val wy1 = cubicNear(ty)
+            val wy2 = cubicNear(1 - ty)
+            val wy3 = 1 - wy0 - wy1 - wy2
+            val xs0 = (x0 - 1).coerceIn(0, guide.width - 1)
+            val xs1 = x0.coerceIn(0, guide.width - 1)
+            val xs2 = (x0 + 1).coerceIn(0, guide.width - 1)
+            val xs3 = (x0 + 2).coerceIn(0, guide.width - 1)
+            val ys0 = (y0 - 1).coerceIn(0, guide.height - 1)
+            val ys1 = y0.coerceIn(0, guide.height - 1)
+            val ys2 = (y0 + 1).coerceIn(0, guide.height - 1)
+            val ys3 = (y0 + 2).coerceIn(0, guide.height - 1)
+            for (c in 0 until 3) {
+                fun row(y: Int) = wx0 * guide.at(xs0, y, c) + wx1 * guide.at(xs1, y, c) + wx2 * guide.at(xs2, y, c) + wx3 * guide.at(xs3, y, c)
+                into[c] += (wy0 * row(ys0) + wy1 * row(ys1) + wy2 * row(ys2) + wy3 * row(ys3)).coerceIn(0f, 1f)
+            }
+        }
+
+        /** OpenCV's cubic weight (a = −0.75) at a distance [d] of 0..1. */
+        private fun cubicNear(d: Float): Float = ((A_CUBIC + 2) * d - (A_CUBIC + 3)) * d * d + 1
+
+        /** OpenCV's cubic weight at a distance [d] of 1..2. */
+        private fun cubicFar(d: Float): Float = ((A_CUBIC * d - 5 * A_CUBIC) * d + 8 * A_CUBIC) * d - 4 * A_CUBIC
+
+        private const val A_CUBIC = -0.75f
 
         /** The photo's luma at (x, y), bilinear (no array per sample: the search takes millions). */
         private fun guideGray(guide: GuideImage, x: Double, y: Double): Float {
