@@ -817,6 +817,8 @@ class QualityTests(context: Context, private val preview: PreviewHost) {
                     if (refused.isNotEmpty()) put("framesNotDescribed", jsonOf(refused.distinct()))
                 }
             }
+            // The camera is closed: the phone may be lowered while the series is developed
+            preview.captured()
             val into = series
             val meta = first
             if (into == null || meta == null) {

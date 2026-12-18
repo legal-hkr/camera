@@ -8,7 +8,10 @@ import android.view.Display
 import androidx.annotation.StringRes
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -27,6 +30,7 @@ import sh.hnet.camera.capabilities.CapabilityReport
 import sh.hnet.camera.diag.live.LiveTest
 import sh.hnet.camera.diag.live.Media
 import sh.hnet.camera.diag.live.PreviewHost
+import sh.hnet.camera.diag.live.idlePreview
 
 data class CameraChoice(val id: String, val facing: Int?)
 
@@ -47,6 +51,8 @@ data class DiagState(
     /** Test key + camera id → a short result line. */
     val results: Map<String, String> = emptyMap(),
     val reportName: String? = null,
+    /** The running test's pictures are taken: it develops them now, the phone needn't be aimed. */
+    val captured: Boolean = false,
 )
 
 /** Runs the probes and the live tests one at a time and keeps one report file per app run, rewritten after every step. */
@@ -63,6 +69,10 @@ class DiagViewModel(application: Application) : AndroidViewModel(application) {
     private val _state = MutableStateFlow(DiagState())
     val state: StateFlow<DiagState> = _state.asStateFlow()
 
+    /** The screen's preview while it is shown (null in the background): the camera's picture between tests, to aim the phone. */
+    private var shown: PreviewHost? = null
+    private var idle: Job? = null
+
     init {
         val cameras = manager.cameraIdList.map { id ->
             CameraChoice(id, manager.getCameraCharacteristics(id).get(CameraCharacteristics.LENS_FACING))
@@ -70,7 +80,37 @@ class DiagViewModel(application: Application) : AndroidViewModel(application) {
         _state.update { it.copy(cameras = cameras, selected = cameras.firstOrNull()?.id) }
     }
 
-    fun select(id: String) = _state.update { it.copy(selected = id) }
+    fun select(id: String) {
+        _state.update { it.copy(selected = id) }
+        restartPreview()
+    }
+
+    /** The screen is shown ([preview]) or gone (null): the picture between tests follows it. */
+    fun previewShown(preview: PreviewHost?) {
+        shown = preview
+        restartPreview()
+    }
+
+    /** A test's pictures are taken ([PreviewHost.captured]). */
+    fun captured() = _state.update { it.copy(captured = true) }
+
+    /** The selected camera's picture while the screen is shown and nothing runs; a camera taken by another app or a failure leaves it dark until the next start. */
+    private fun restartPreview() {
+        val previous = idle
+        idle = viewModelScope.launch {
+            previous?.cancelAndJoin()
+            val preview = shown ?: return@launch
+            val camera = _state.value.selected ?: return@launch
+            if (_state.value.busy != null) return@launch
+            try {
+                idlePreview(manager, camera, preview)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // Taken by another app or refused: dark until the next start or test
+            }
+        }
+    }
 
     fun runProbes(display: Display?) = exclusive("probes") {
         val report = withContext(Dispatchers.Default) { CapabilityReport(getApplication()).run(display) }
@@ -90,7 +130,7 @@ class DiagViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private suspend fun runOne(test: LiveTest, camera: String, preview: PreviewHost) {
-        _state.update { it.copy(busy = test.key) }
+        _state.update { it.copy(busy = test.key, captured = false) }
         val result = runCatching { test.run(camera) }.getOrElse { error(it) }
         live["${test.key} (camera $camera)"] = result
         _state.update { it.copy(results = it.results + ("${test.key}/$camera" to line(result))) }
@@ -99,13 +139,18 @@ class DiagViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun exclusive(name: String, block: suspend () -> Unit) {
         if (_state.value.busy != null) return
-        _state.update { it.copy(busy = name) }
+        _state.update { it.copy(busy = name, captured = false) }
+        val previewing = idle
+        idle = null
         viewModelScope.launch {
             try {
+                // The picture between tests closes its camera first: a test opens it itself
+                previewing?.cancelAndJoin()
                 block()
                 save()
             } finally {
-                _state.update { it.copy(busy = null) }
+                _state.update { it.copy(busy = null, captured = false) }
+                restartPreview()
             }
         }
     }

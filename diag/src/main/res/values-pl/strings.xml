@@ -8,6 +8,7 @@
     <string name="button_run_all">Uruchom wszystkie testy</string>
     <string name="button_run">Uruchom</string>
     <string name="msg_report">Raport: %1$s</string>
+    <string name="msg_captured">Zdjęcia zrobione, trwa przetwarzanie. Można opuścić telefon.</string>
 
     <!-- Cameras and the capability summary -->
     <string name="label_camera">%1$s (%2$s)</string>

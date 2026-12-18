@@ -2,8 +2,11 @@ package sh.hnet.camera.diag
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.media.AudioManager
+import android.media.ToneGenerator
 import android.os.Bundle
 import android.util.Size
+import android.view.HapticFeedbackConstants
 import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
@@ -44,6 +47,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.dynamicDarkColorScheme
 import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -51,15 +55,18 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.LifecycleStartEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import sh.hnet.camera.diag.live.LiveTests
@@ -88,11 +95,18 @@ private fun DiagTheme(content: @Composable () -> Unit) {
     )
 }
 
-/** The preview a test draws into: a SurfaceView whose buffer gets the size the test asks for; waits until the surface has that size. */
-private class SurfacePreview : PreviewHost, SurfaceHolder.Callback {
+/**
+ * The preview a test draws into: a SurfaceView whose buffer gets the size the test asks for; waits until the surface has that size. [ready]: its surface
+ * exists (the picture between tests waits for it); [onCaptured]: a test's pictures are taken.
+ */
+private class SurfacePreview(private val onCaptured: () -> Unit, private val onGone: () -> Unit) : PreviewHost, SurfaceHolder.Callback {
     var view: SurfaceView? = null
+    var ready by mutableStateOf(false)
+        private set
     private var wanted: Size? = null
     private var waiter: CompletableDeferred<Surface>? = null
+
+    override fun captured() = onCaptured()
 
     override suspend fun surface(size: Size): Surface = withContext(Dispatchers.Main) {
         val surfaceView = view?.takeIf { it.isAttachedToWindow } ?: error("the preview is not on screen")
@@ -106,13 +120,19 @@ private class SurfacePreview : PreviewHost, SurfaceHolder.Callback {
         withTimeout(5000) { deferred.await() }
     }
 
-    override fun surfaceCreated(holder: SurfaceHolder) = Unit
+    override fun surfaceCreated(holder: SurfaceHolder) {
+        ready = true
+    }
 
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
         if (wanted == Size(width, height)) waiter?.complete(holder.surface)
     }
 
-    override fun surfaceDestroyed(holder: SurfaceHolder) = Unit
+    override fun surfaceDestroyed(holder: SurfaceHolder) {
+        ready = false
+        // The picture between tests stops at once, not a recomposition later (a recreated screen may never compose this one again)
+        onGone()
+    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
@@ -122,8 +142,27 @@ private fun DiagScreen(model: DiagViewModel = viewModel()) {
     val state by model.state.collectAsStateWithLifecycle()
     var granted by remember { mutableStateOf(ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) }
     val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted = it }
-    val preview = remember { SurfacePreview() }
+    val preview = remember { SurfacePreview(onCaptured = { model.captured() }, onGone = { model.previewShown(null) }) }
     val tests = remember { LiveTests(context.applicationContext, preview).all + QualityTests(context.applicationContext, preview).all }
+    // The camera's picture between tests while the screen is in front and its surface exists (aiming in the dark was guesswork)
+    LifecycleStartEffect(granted, preview.ready) {
+        model.previewShown(if (granted && preview.ready) preview else null)
+        onStopOrDispose { model.previewShown(null) }
+    }
+    // The pictures taken: a buzz and a tone, the phone may be lowered (a cold evening's long development needn't be watched)
+    val view = LocalView.current
+    LaunchedEffect(state.captured) {
+        if (!state.captured) return@LaunchedEffect
+        view.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
+        // A tone the audio system refuses (it throws then) isn't worth the test
+        val tone = runCatching { ToneGenerator(AudioManager.STREAM_NOTIFICATION, 80) }.getOrNull() ?: return@LaunchedEffect
+        try {
+            tone.startTone(ToneGenerator.TONE_PROP_ACK, 400)
+            delay(500)
+        } finally {
+            tone.release()
+        }
+    }
 
     Scaffold(topBar = { TopAppBar(title = { Text(stringResource(R.string.app_name)) }) }) { padding ->
         if (!granted) {
@@ -148,6 +187,7 @@ private fun DiagScreen(model: DiagViewModel = viewModel()) {
                     Button(enabled = state.busy == null, onClick = { model.runProbes(context.display) }) { Text(stringResource(R.string.button_probes)) }
                     Button(enabled = state.busy == null, onClick = { model.runAll(tests, preview) }) { Text(stringResource(R.string.button_run_all)) }
                     if (state.busy != null) LoadingIndicator()
+                    if (state.captured) Text(stringResource(R.string.msg_captured), color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.bodyMedium)
                 }
             }
             LazyColumn(Modifier.fillMaxWidth().weight(1f), contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {

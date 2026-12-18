@@ -63,8 +63,11 @@ import sh.hnet.camera.capabilities.sizeText
 import sh.hnet.camera.diag.R
 
 /** Where the tests show what the camera sees; the surface gets the buffer size a test needs (high-speed sessions need the preview at the video size). */
-fun interface PreviewHost {
+interface PreviewHost {
     suspend fun surface(size: Size): Surface
+
+    /** A test's pictures are taken and the camera closed; what follows (developing them) needs no aiming. */
+    fun captured() = Unit
 }
 
 /** A test a person runs with the phone pointed at a scene; it returns what really happened, measured, next to what the camera declared. */
