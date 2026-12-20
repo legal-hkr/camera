@@ -3,6 +3,8 @@ package sh.hnet.camera.diag.live
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CaptureResult
 import android.hardware.camera2.params.ColorSpaceTransform
+import android.graphics.ImageFormat
+import android.media.Image
 import android.os.Build
 import java.io.OutputStream
 import java.nio.ByteBuffer
@@ -33,6 +35,53 @@ object TinyDng {
 
     /** The same pattern with every pixel a 2 × 2 block of its colour: the quad Bayer of a 50 MP sensor, a 4 × 4 repeat. */
     fun quad(cfa: Int): IntArray = bayer(cfa).let { b -> IntArray(16) { i -> b[(i / 8) * 2 + (i % 4) / 2] } }
+
+    /**
+     * A RAW10 or RAW_SENSOR image as 16-bit samples, row by row (RAW10: four pixels in five bytes unpacked); [rearranged]: quad Bayer made plain, in each
+     * 4 × 4 block columns 1 and 2, and rows 1 and 2, swapped.
+     */
+    fun unpack(image: Image, rearranged: Boolean): ByteBuffer {
+        val width = image.width
+        val height = image.height
+        val plane = image.planes[0]
+        val source = plane.buffer
+        val stride = plane.rowStride
+        val out = ByteBuffer.allocateDirect(width * height * 2).order(ByteOrder.nativeOrder())
+        val row = ShortArray(width)
+        val packed = ByteArray(if (image.format == ImageFormat.RAW10) width * 5 / 4 else width * 2)
+        val samples = ByteBuffer.wrap(packed).order(ByteOrder.nativeOrder())
+        for (y in 0 until height) {
+            source.position(y * stride)
+            source.get(packed)
+            if (image.format == ImageFormat.RAW10) {
+                for (group in 0 until width / 4) {
+                    val at = group * 5
+                    val low = packed[at + 4].toInt() and 0xFF
+                    for (i in 0 until 4) row[group * 4 + i] = (((packed[at + i].toInt() and 0xFF) shl 2) or ((low shr (2 * i)) and 3)).toShort()
+                }
+            } else {
+                samples.position(0)
+                samples.asShortBuffer().get(row)
+            }
+            // Columns 1 and 2 of every block swapped
+            if (rearranged) for (x in 0 until width step 4) {
+                val keep = row[x + 1]
+                row[x + 1] = row[x + 2]
+                row[x + 2] = keep
+            }
+            // Rows 1 and 2 of every block swapped: written to the other's place
+            val target = when {
+                !rearranged -> y
+                y % 4 == 1 -> y + 1
+                y % 4 == 2 -> y - 1
+                else -> y
+            }
+            out.position(target * width * 2)
+            out.asShortBuffer().put(row)
+        }
+        out.position(0)
+        return out
+    }
 
     /** [pixels]: 16-bit samples, row by row, in the colour [pattern] (2 × 2 or 4 × 4, row by row). */
     fun write(out: OutputStream, width: Int, height: Int, pixels: ByteBuffer, pattern: IntArray, chars: CameraCharacteristics, result: CaptureResult, exifOrientation: Int) {

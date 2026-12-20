@@ -579,6 +579,62 @@ class QualityTests(context: Context, private val preview: PreviewHost) {
         return null
     }
 
+    /**
+     * The lens' maximum-resolution RAW frame next to its preview, saved as a DNG in the sensor's own layout (quad Bayer: its 4 × 4 colour pattern; the
+     * computer rearranges it) – only in a session the camera confirms (a refused maximum-resolution mode may restart the camera service).
+     */
+    private suspend fun fullResolutionFrame(device: CameraDevice, thread: CameraThread, surface: Surface, lens: Lens, folder: String): JsonObject {
+        val (format, size) = maximumRaw(lens) ?: return buildJsonObject { put("skipped", "no maximum-resolution RAW") }
+        ImageQueue(imageReader(size.width, size.height, format, 2), thread).use { queue ->
+            val raw = OutputConfiguration(queue.reader.surface).apply {
+                if (lens.physical) setPhysicalCameraId(lens.id)
+                addSensorPixelModeUsed(CameraMetadata.SENSOR_PIXEL_MODE_MAXIMUM_RESOLUTION)
+            }
+            val outputs = listOf(OutputConfiguration(surface), raw)
+            if (supported(device.id, outputs) != true) return buildJsonObject { put("skipped", "session not confirmed") }
+            val session = device.session(outputs, thread)
+            try {
+                device.repeating(session, thread, listOf(surface)) { set(CaptureRequest.CONTROL_ZOOM_RATIO, 1f) }
+                delay(1500)
+                val builder = if (lens.physical) device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE, setOf(lens.id)) else device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE)
+                val request = builder.apply {
+                    addTarget(queue.reader.surface)
+                    set(CaptureRequest.CONTROL_ZOOM_RATIO, 1f)
+                    set(CaptureRequest.SENSOR_PIXEL_MODE, CameraMetadata.SENSOR_PIXEL_MODE_MAXIMUM_RESOLUTION)
+                    if (lens.physical) setPhysicalCameraKey(CaptureRequest.SENSOR_PIXEL_MODE, CameraMetadata.SENSOR_PIXEL_MODE_MAXIMUM_RESOLUTION, lens.id)
+                }
+                val result = session.captureOnce(request.build(), thread)
+                val image = withTimeoutOrNull(5000) { queue.next(6000) } ?: return buildJsonObject {
+                    put("delivered", false)
+                    resultJson(result).forEach { (k, v) -> put(k, v) }
+                }
+                return image.use {
+                    val physical = own(result, lens)
+                    val cfa = lens.chars.get(CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT) ?: CameraMetadata.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_GBRG
+                    val binning = physical.get(CaptureResult.SENSOR_RAW_BINNING_FACTOR_USED)
+                    val pixels = withContext(Dispatchers.Default) { TinyDng.unpack(it, rearranged = false) }
+                    val name = "z1.0_full_${it.width}x${it.height}.dng"
+                    val orientation = exifOrientation(lens.chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0)
+                    withContext(Dispatchers.IO) {
+                        Media.writeDownload(resolver, folder, name, "image/x-adobe-dng") { out -> TinyDng.write(out, it.width, it.height, pixels, TinyDng.quad(cfa), lens.chars, physical, orientation) }
+                    }
+                    buildJsonObject {
+                        put("delivered", true)
+                        put("file", name)
+                        put("format", Names.format(format))
+                        put("size", "${it.width}x${it.height}")
+                        put("cfa", cfa)
+                        put("pixelMode", jsonOf(physical.get(CaptureResult.SENSOR_PIXEL_MODE)))
+                        put("rawBinningFactorUsed", jsonOf(binning))
+                        resultJson(result).forEach { (k, v) -> put(k, v) }
+                    }
+                }
+            } finally {
+                session.close()
+            }
+        }
+    }
+
     private suspend fun maximumResolutionRaw(device: CameraDevice, thread: CameraThread, surface: Surface, lens: Lens, zoom: Float, folder: String, withPreview: Boolean): JsonObject {
         val (format, size) = maximumRaw(lens)!!
         ImageQueue(imageReader(size.width, size.height, format, 2), thread).use { queue ->
@@ -815,6 +871,9 @@ class QualityTests(context: Context, private val preview: PreviewHost) {
                         }
                     })
                     if (refused.isNotEmpty()) put("framesNotDescribed", jsonOf(refused.distinct()))
+                    // One frame of the series' lens at its full resolution (20 Dec 2026): whether the 50 MP sensor unbinned gives the phone's fine detail,
+                    // which a binned frame lacks (the bridge's sign plate: half the phone's finest octave)
+                    put("fullResolution", probe { fullResolutionFrame(device, thread, surface, lens, folder) })
                 }
             }
             // The camera is closed: the phone may be lowered while the series is developed

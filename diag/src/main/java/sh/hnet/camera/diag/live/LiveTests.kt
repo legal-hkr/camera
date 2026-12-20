@@ -1738,7 +1738,7 @@ class LiveTests(context: Context, private val preview: PreviewHost) {
                     val files = queue.next().use { image ->
                         listOf(true, false).map { rearranged ->
                             val started = SystemClock.elapsedRealtime()
-                            val pixels = unpack(image, rearranged)
+                            val pixels = TinyDng.unpack(image, rearranged)
                             if (rearranged) remosaicMs = SystemClock.elapsedRealtime() - started
                             val dng = Media.newImage(resolver, "PRO50_${stamp}_cam${id}_${if (rearranged) "bayer" else "quad"}.dng", "image/x-adobe-dng")
                             resolver.openOutputStream(dng)!!.use { TinyDng.write(it, size.width, size.height, pixels, if (rearranged) TinyDng.bayer(cfa) else TinyDng.quad(cfa), chars, result, exifOrientation(orientation(id))) }
@@ -1758,44 +1758,6 @@ class LiveTests(context: Context, private val preview: PreviewHost) {
                 }
             }
         }
-    }
-
-    /** A RAW10 image as 16-bit samples (four pixels in five bytes unpacked); [rearranged]: quad Bayer made plain, in each 4 × 4 block columns 1 and 2, and rows 1 and 2, swapped. */
-    private fun unpack(image: Image, rearranged: Boolean): ByteBuffer {
-        val width = image.width
-        val height = image.height
-        val plane = image.planes[0]
-        val source = plane.buffer
-        val stride = plane.rowStride
-        val out = ByteBuffer.allocateDirect(width * height * 2).order(ByteOrder.nativeOrder())
-        val row = ShortArray(width)
-        val packed = ByteArray(width * 5 / 4)
-        for (y in 0 until height) {
-            source.position(y * stride)
-            source.get(packed)
-            for (group in 0 until width / 4) {
-                val at = group * 5
-                val low = packed[at + 4].toInt() and 0xFF
-                for (i in 0 until 4) row[group * 4 + i] = (((packed[at + i].toInt() and 0xFF) shl 2) or ((low shr (2 * i)) and 3)).toShort()
-            }
-            // Columns 1 and 2 of every block swapped
-            if (rearranged) for (x in 0 until width step 4) {
-                val keep = row[x + 1]
-                row[x + 1] = row[x + 2]
-                row[x + 2] = keep
-            }
-            // Rows 1 and 2 of every block swapped: written to the other's place
-            val target = when {
-                !rearranged -> y
-                y % 4 == 1 -> y + 1
-                y % 4 == 2 -> y - 1
-                else -> y
-            }
-            out.position(target * width * 2)
-            out.asShortBuffer().put(row)
-        }
-        out.position(0)
-        return out
     }
 
     // RAW: a DNG at the default (binned) size, then RAW10 at the sensor's full resolution where it is offered only in maximum-resolution mode
