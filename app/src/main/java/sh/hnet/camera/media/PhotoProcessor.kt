@@ -687,7 +687,10 @@ class PhotoProcessor(private val context: Context, private val media: MediaFiles
         } else {
             DngCrop.framing(0.0, 0.0, w.toDouble(), h.toDouble(), taken.zoom, taken.aspect, taken.cropShare)
         }
-        val (fx, fy, fw, fh) = framing.map { it.toInt() }
+        val (fx0, fy0, fw0, fh0) = framing.map { it.toInt() }
+        // With a gain map the cut lies on its blocks (4 × 4 pixels): cut between them the map came out 1–3 pixels off the picture (fringes on HDR screens)
+        val block = (w / developed.gainMap.width.coerceAtLeast(1)).coerceAtLeast(1)
+        val (fx, fy, fw, fh) = if (taken.ultraHdr) BlockCrop.inward(fx0, fy0, fw0, fh0, block).toList() else listOf(fx0, fy0, fw0, fh0)
         val x = fx.coerceIn(0, w - 1)
         val y = fy.coerceIn(0, h - 1)
         val cw = fw.coerceIn(1, w - x)
